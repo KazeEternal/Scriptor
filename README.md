@@ -88,6 +88,43 @@ dotnet run --project Scripts -- --run-playlist "Nightly Build Playlist" --playli
 - `--set "Key=Value"` repeatable per-parameter override.
 - `--params-file <path>` load parameter overrides from JSON.
 
+### 4) Use from AI assistants (MCP)
+The `Scripts` CLI can run as a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so MCP clients such as Claude Desktop, Claude Code, VS Code or Cursor can discover and run your routines.
+
+```powershell
+dotnet build Scripts -c Release
+.\Scripts\bin\Release\net10.0\Scripts.exe --mcp --scripts-root "D:\Development\Scriptor\User_Defined_Scripts"
+```
+
+What the server exposes:
+
+- **One tool per routine.** Tool names are the routine display names in `snake_case` (for example `hello_to_a_person`). Parameters become typed JSON-schema properties keyed by the C# parameter name, with `[Parameter]` names, descriptions and defaults carried over. Enums become choice lists; `FileInfo`/`DirectoryInfo` take paths.
+- `scriptor_list_playlists`: list saved playlists and their routines.
+- `scriptor_run_playlist`: run a playlist by name.
+- `scriptor_reload_scripts`: recompile and return compile diagnostics.
+
+Tool results contain the routine's success/failure, duration, its log output, and any exception. Progress-channel updates are forwarded as MCP progress notifications when the client asks for them. The hot-reload watcher stays on, and the server notifies clients (`tools/list_changed`) whenever scripts are recompiled.
+
+Example client configuration (Claude Desktop `claude_desktop_config.json`; other clients use the same `command`/`args` shape):
+
+```json
+{
+  "mcpServers": {
+    "scriptor": {
+      "command": "D:\\Development\\Scriptor\\Scripts\\bin\\Release\\net10.0\\Scripts.exe",
+      "args": ["--mcp", "--scripts-root", "D:\\Development\\Scriptor\\User_Defined_Scripts"]
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add scriptor -- "D:\Development\Scriptor\Scripts\bin\Release\net10.0\Scripts.exe" --mcp --scripts-root "D:\Development\Scriptor\User_Defined_Scripts"`
+
+Notes:
+- Point clients at the built executable rather than `dotnet run`, because `dotnet run` prints build output to stdout, which corrupts the protocol stream.
+- In MCP mode, stdout is reserved for the protocol: logger output and any `Console.WriteLine` inside scripts go to stderr (and the session log). Scripts that read from the console get empty input.
+- Routines run with your user's permissions, so treat the server like any other local automation and review tool calls before approving them.
+
 ## Key features
 
 ### Hot reload and dynamic execution

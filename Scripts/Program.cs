@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Scripts.Scriptor;
 using Scripts.Scriptor.Conductor;
@@ -14,6 +16,20 @@ namespace Scripts
     {
         public static async Task<int> Main(string[] args)
         {
+            // In MCP mode stdout carries the JSON-RPC protocol, so claim the raw stdio streams first and send
+            // everything else (logger output, Console.WriteLine calls inside scripts) to stderr. Scripts that read
+            // from the console get an empty stdin instead of swallowing protocol messages.
+            TextReader? mcpInput = null;
+            TextWriter? mcpOutput = null;
+            if (args.Any(arg => arg.Equals("--mcp", StringComparison.OrdinalIgnoreCase)))
+            {
+                var utf8 = new UTF8Encoding(false);
+                mcpInput = new StreamReader(Console.OpenStandardInput(), utf8);
+                mcpOutput = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = false };
+                Console.SetOut(Console.Error);
+                Console.SetIn(TextReader.Null);
+            }
+
             Logger.Event += Logger_Event;
             Logger.Warning += Logger_Warning;
             Logger.Error += Logger_Error;
@@ -66,6 +82,12 @@ namespace Scripts
                 }
 
                 return result.Succeeded ? 0 : 1;
+            }
+
+            if (mcpInput != null && mcpOutput != null)
+            {
+                var server = new McpServer(runtime, options.PlaylistFile, mcpInput, mcpOutput);
+                return await server.RunAsync(CancellationToken.None).ConfigureAwait(false);
             }
 
             if (options.ListRoutines)
@@ -448,7 +470,7 @@ namespace Scripts
                 ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
-        private static List<PlaylistDefinition> LoadPlaylists(string filePath)
+        internal static List<PlaylistDefinition> LoadPlaylists(string filePath)
         {
             try
             {
@@ -461,7 +483,7 @@ namespace Scripts
             }
         }
 
-        private static string GetRoutineKey(ScriptRoutineDescriptor routine)
+        internal static string GetRoutineKey(ScriptRoutineDescriptor routine)
         {
             return (routine.Method.DeclaringType?.FullName ?? "<unknown>") + "." + routine.Method.Name;
         }
@@ -555,6 +577,12 @@ namespace Scripts
                     continue;
                 }
 
+                if (arg.Equals("--mcp", StringComparison.OrdinalIgnoreCase))
+                {
+                    options.Mcp = true;
+                    continue;
+                }
+
                 if (arg.Equals("--help", StringComparison.OrdinalIgnoreCase) ||
                     arg.Equals("-h", StringComparison.OrdinalIgnoreCase) ||
                     arg.Equals("/?", StringComparison.OrdinalIgnoreCase))
@@ -593,11 +621,17 @@ namespace Scripts
             Console.WriteLine("  --run-playlist <playlist-name>   Run one playlist by name.");
             Console.WriteLine("  --playlist-file <path>           Override playlists.json path.");
             Console.WriteLine();
+            Console.WriteLine("MCP server:");
+            Console.WriteLine("  --mcp                            Run as a Model Context Protocol server over stdio.");
+            Console.WriteLine("                                   Each routine becomes a tool; playlists and reload are tools too.");
+            Console.WriteLine("                                   Combine with --scripts-root and --playlist-file as needed.");
+            Console.WriteLine();
             Console.WriteLine("Examples:");
             Console.WriteLine("  dotnet run --project Scripts -- --list-routines");
             Console.WriteLine("  dotnet run --project Scripts -- --run-routine \"Hello to a Person\" --set \"Person Name=CI Runner\"");
             Console.WriteLine("  dotnet run --project Scripts -- --run-routine Scripts.Scripting.HelloWorldScripts.HelloWorlder --params-file .\\ci\\params.json");
             Console.WriteLine("  dotnet run --project Scripts -- --run-playlist \"Nightly Build Playlist\"");
+            Console.WriteLine("  Scripts.exe --mcp --scripts-root D:\\Scripts\\User_Defined_Scripts");
         }
 
         private static void Logger_Error(string format, params object[] args)
@@ -644,7 +678,7 @@ namespace Scripts
             return TryConvert(parameterType, input, out value);
         }
 
-        private static bool TryConvert(Type type, string? value, out object? output)
+        internal static bool TryConvert(Type type, string? value, out object? output)
         {
             var targetType = Nullable.GetUnderlyingType(type) ?? type;
             var raw = value ?? string.Empty;
@@ -723,16 +757,17 @@ namespace Scripts
             public Dictionary<string, string> Parameters { get; } = new(StringComparer.OrdinalIgnoreCase);
             public bool ListRoutines { get; set; }
             public bool ListPlaylists { get; set; }
+            public bool Mcp { get; set; }
             public bool ShowHelp { get; set; }
         }
 
-        private enum PlaylistItemType
+        internal enum PlaylistItemType
         {
             Routine,
             ParallelGroup,
         }
 
-        private sealed class PlaylistItemDefinition
+        internal sealed class PlaylistItemDefinition
         {
             public string Id { get; set; } = Guid.NewGuid().ToString("N");
             public string DisplayName { get; set; } = string.Empty;
@@ -742,7 +777,7 @@ namespace Scripts
             public List<PlaylistItemDefinition> Children { get; set; } = new();
         }
 
-        private sealed class PlaylistDefinition
+        internal sealed class PlaylistDefinition
         {
             public string Name { get; set; } = string.Empty;
             public DateTimeOffset? LastEditedAt { get; set; }

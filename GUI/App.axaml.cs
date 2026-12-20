@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using System;
 
 namespace GUI
 {
@@ -15,7 +16,8 @@ namespace GUI
         {
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
-                desktop.MainWindow = new MainWindow();
+                Program.ConfigureStartup(desktop.Args ?? Array.Empty<string>());
+                desktop.MainWindow = new MainWindow(Program.StartMinimized);
             }
 
             base.OnFrameworkInitializationCompleted();

@@ -78,13 +78,17 @@ namespace GUI
         private Point _dragStartPoint;
         private QuickCommandWindow? _quickCommandWindow;
 
-        public MainWindow()
+        public MainWindow(bool startMinimized = false)
         {
             _settingsService = new SettingsService(SettingsService.GetDefaultSettingsPath());
             _scriptsRoot = Path.GetFullPath(ResolveScriptsRoot(_settingsService.Current));
             InitializeComponent();
 
             RestoreWindowState();
+            if (startMinimized)
+            {
+                WindowState = WindowState.Minimized;
+            }
 
             _reloadButton.Click += ReloadButton_Click;
             _runButton.Click += RunButton_Click;
@@ -1441,6 +1445,7 @@ namespace GUI
                         if (Process.Start(new ProcessStartInfo(command.Target)
                         {
                             Arguments = command.Arguments ?? string.Empty,
+                            WorkingDirectory = command.WorkingDirectory ?? string.Empty,
                             UseShellExecute = true,
                         }) == null)
                         {

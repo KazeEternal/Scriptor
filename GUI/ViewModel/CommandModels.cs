@@ -16,6 +16,7 @@ namespace GUI.ViewModel
         public CommandType Type { get; set; }
         public string Target { get; set; } = string.Empty;
         public string? Arguments { get; set; }
+        public string? WorkingDirectory { get; set; }
         public string? IconPath { get; set; }
     }
 }
