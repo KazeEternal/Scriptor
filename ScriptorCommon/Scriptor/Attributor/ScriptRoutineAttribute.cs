@@ -11,6 +11,9 @@ namespace Scripts.Scriptor.Attributor
         public string Name { get; private set; } = null;
         public string Description { get; private set; } = null;
 
+        /// <summary>What running the routine can do, for example <c>Safety = RoutineSafety.Destructive</c>.</summary>
+        public RoutineSafety Safety { get; set; } = RoutineSafety.Unspecified;
+
         public ScriptRoutineAttribute(string displayName, string displayDescription)
         {
             Name = displayName;

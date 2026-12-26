@@ -12,17 +12,24 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Scripts.Scriptor;
+using Scripts.Scriptor.Attributor;
 using Scripts.Scriptor.Conductor;
+using Scripts.Scriptor.Historator;
 
 namespace Scripts
 {
     /// <summary>
     /// Minimal Model Context Protocol (MCP) server over stdio (newline-delimited JSON-RPC 2.0).
-    /// Exposes every discovered script routine as an MCP tool, plus playlist and reload tools.
+    /// Exposes script routines as MCP tools, plus tools for playlists, background runs, history and script files.
+    /// Serves both clients that open with an initialize handshake (2025-11-25 and earlier) and clients that send
+    /// their protocol version with every request (2026-07-28).
     /// </summary>
-    internal sealed class McpServer
+    internal sealed partial class McpServer
     {
-        private static readonly string[] SupportedProtocolVersions =
+        private const string ModernProtocolVersion = "2026-07-28";
+        private const string MetaPrefix = "io.modelcontextprotocol/";
+
+        private static readonly string[] LegacyProtocolVersions =
         {
             "2025-11-25",
             "2025-06-18",
@@ -30,37 +37,42 @@ namespace Scripts
             "2024-11-05",
         };
 
-        private const string ListPlaylistsTool = "scriptor_list_playlists";
-        private const string RunPlaylistTool = "scriptor_run_playlist";
-        private const string ReloadScriptsTool = "scriptor_reload_scripts";
         private const int MaxToolNameLength = 64;
         private const int MaxOutputChars = 60_000;
-
-        private static readonly string[] ReservedToolNames = { ListPlaylistsTool, RunPlaylistTool, ReloadScriptsTool };
 
         private readonly ScriptRuntimeService _runtime;
         private readonly string? _playlistFile;
         private readonly TextReader _input;
         private readonly TextWriter _output;
+        private readonly TimeSpan _maxWait;
+        private readonly McpRuns _runs = new();
+        private readonly ConcurrentDictionary<string, McpRun> _runsByRequest = new();
+        private readonly ConcurrentDictionary<string, byte> _canceledRequests = new();
+        private readonly ConcurrentDictionary<string, JsonNode> _subscriptions = new();
         private readonly SemaphoreSlim _writeGate = new(1, 1);
         private readonly object _toolGate = new();
         private readonly ConcurrentDictionary<Task, byte> _inFlight = new();
 
         private ScriptRuntimeSnapshot? _mappedSnapshot;
+        private RoutineOptions _options;
         private List<RoutineTool> _routineTools = new();
         private volatile bool _initialized;
 
-        public McpServer(ScriptRuntimeService runtime, string? playlistFile, TextReader input, TextWriter output)
+        /// <param name="maxWait">How long a tool call may take before it returns a run id and carries on in the background.</param>
+        public McpServer(ScriptRuntimeService runtime, string? playlistFile, TextReader input, TextWriter output, TimeSpan? maxWait = null)
         {
             _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
             _playlistFile = playlistFile;
             _input = input ?? throw new ArgumentNullException(nameof(input));
             _output = output ?? throw new ArgumentNullException(nameof(output));
+            _maxWait = maxWait ?? DefaultMaxWait;
+            _options = RoutineOptions.Load(runtime.ScriptsRoot);
         }
 
         public async Task<int> RunAsync(CancellationToken cancellationToken)
         {
             _runtime.ScriptsReloaded += OnScriptsReloaded;
+            using var optionsWatcher = WatchOptions();
             Console.Error.WriteLine("Scriptor MCP server listening on stdio. Scripts root: {0}", _runtime.ScriptsRoot);
 
             try
@@ -107,6 +119,17 @@ namespace Scripts
                 try
                 {
                     await Task.WhenAll(_inFlight.Keys.ToArray()).ConfigureAwait(false);
+
+                    // Exiting now would kill background runs halfway through.
+                    await _runs.WhenAllFinished().ConfigureAwait(false);
+                    foreach (var id in _subscriptions.Values)
+                    {
+                        await SendResultAsync(id, new JsonObject
+                        {
+                            ["resultType"] = "complete",
+                            ["_meta"] = new JsonObject { [MetaPrefix + "subscriptionId"] = id.DeepClone() },
+                        }).ConfigureAwait(false);
+                    }
                 }
                 catch
                 {
@@ -138,7 +161,7 @@ namespace Scripts
 
             if (id == null)
             {
-                HandleNotification(method);
+                HandleNotification(method, obj["params"] as JsonObject);
                 return;
             }
 
@@ -148,71 +171,221 @@ namespace Scripts
             task.ContinueWith(t => _inFlight.TryRemove(t, out _), TaskScheduler.Default);
         }
 
-        private void HandleNotification(string method)
+        private void HandleNotification(string method, JsonObject? parameters)
         {
             switch (method)
             {
                 case "notifications/initialized":
                     _initialized = true;
                     break;
-                // notifications/cancelled: routines can't be interrupted mid-run, so it is ignored.
+
+                case "notifications/cancelled":
+                    var key = parameters?["requestId"]?.ToJsonString();
+                    if (key == null || _subscriptions.TryRemove(key, out _))
+                    {
+                        break;
+                    }
+
+                    if (_runsByRequest.TryGetValue(key, out var run))
+                    {
+                        _canceledRequests[key] = 0;
+                        run.Stop();
+                    }
+
+                    break;
             }
         }
 
         private async Task HandleRequestAsync(JsonNode id, string method, JsonObject? parameters)
         {
+            var key = id.ToJsonString();
             try
             {
+                var modern = IsModern(parameters);
+                if (method == "subscriptions/listen")
+                {
+                    await ListenAsync(id, parameters).ConfigureAwait(false);
+                    return;
+                }
+
                 JsonNode result = method switch
                 {
                     "initialize" => HandleInitialize(parameters),
+                    "server/discover" => HandleDiscover(),
                     "ping" => new JsonObject(),
                     "tools/list" => HandleToolsList(),
-                    "tools/call" => await HandleToolCallAsync(parameters).ConfigureAwait(false),
+                    "tools/call" => await HandleToolCallAsync(key, parameters).ConfigureAwait(false),
+                    "resources/list" => HandleResourcesList(),
+                    "resources/templates/list" => HandleResourceTemplatesList(),
+                    "resources/read" => HandleResourceRead(parameters),
                     _ => throw new McpException(-32601, $"Method not found: {method}"),
                 };
+
+                if (_canceledRequests.ContainsKey(key))
+                {
+                    return; // the client has stopped listening for this answer
+                }
+
+                if ((modern || method == "server/discover") && result is JsonObject body)
+                {
+                    AddModernFields(body, method);
+                }
 
                 await SendResultAsync(id, result).ConfigureAwait(false);
             }
             catch (McpException ex)
             {
-                await SendErrorAsync(id, ex.Code, ex.Message).ConfigureAwait(false);
+                await SendErrorAsync(id, ex.Code, ex.Message, ex.Details).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine("MCP request '{0}' failed: {1}", method, ex);
                 await SendErrorAsync(id, -32603, "Internal error: " + ex.Message).ConfigureAwait(false);
             }
+            finally
+            {
+                _runsByRequest.TryRemove(key, out _);
+                _canceledRequests.TryRemove(key, out _);
+            }
+        }
+
+        /// <summary>True when the request carries its own protocol version, as 2026-07-28 clients do.</summary>
+        private bool IsModern(JsonObject? parameters)
+        {
+            var meta = parameters?["_meta"] as JsonObject;
+            var requested = GetString(meta, MetaPrefix + "protocolVersion");
+            if (requested == null)
+            {
+                return false;
+            }
+
+            if (requested != ModernProtocolVersion && !LegacyProtocolVersions.Contains(requested))
+            {
+                throw new McpException(-32022, "Unsupported protocol version", new JsonObject
+                {
+                    ["supported"] = SupportedVersions(),
+                    ["requested"] = requested,
+                });
+            }
+
+            SetClient(meta?[MetaPrefix + "clientInfo"] as JsonObject);
+            return requested == ModernProtocolVersion;
+        }
+
+        private static JsonArray SupportedVersions()
+        {
+            var versions = new JsonArray(ModernProtocolVersion);
+            foreach (var version in LegacyProtocolVersions)
+            {
+                versions.Add(version);
+            }
+
+            return versions;
+        }
+
+        private void SetClient(JsonObject? clientInfo)
+        {
+            var name = GetString(clientInfo, "title") ?? GetString(clientInfo, "name");
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                _runtime.RunSource = name.Length > 40 ? name[..40] : name;
+            }
+        }
+
+        private static JsonObject ServerInfo() => new()
+        {
+            ["name"] = "scriptor",
+            ["title"] = "Scriptor",
+            ["version"] = typeof(McpServer).Assembly.GetName().Version?.ToString() ?? "1.0.0",
+        };
+
+        private static JsonObject Capabilities() => new()
+        {
+            ["tools"] = new JsonObject { ["listChanged"] = true },
+            ["resources"] = new JsonObject(),
+        };
+
+        private static void AddModernFields(JsonObject result, string method)
+        {
+            result["resultType"] = "complete";
+            result["_meta"] = new JsonObject { [MetaPrefix + "serverInfo"] = ServerInfo() };
+            if (method is "server/discover" or "tools/list" or "resources/list" or "resources/templates/list" or "resources/read")
+            {
+                result["ttlMs"] = method == "server/discover" ? 3_600_000 : method == "tools/list" ? 5_000 : 0;
+                result["cacheScope"] = "private";
+            }
+        }
+
+        private JsonObject HandleDiscover() => new()
+        {
+            ["supportedVersions"] = SupportedVersions(),
+            ["capabilities"] = Capabilities(),
+            ["instructions"] = Instructions(),
+        };
+
+        private async Task ListenAsync(JsonNode id, JsonObject? parameters)
+        {
+            var honored = new JsonObject();
+            var wantsTools = (parameters?["notifications"] as JsonObject)?["toolsListChanged"] is JsonValue value
+                && value.TryGetValue<bool>(out var wanted) && wanted;
+            if (wantsTools)
+            {
+                honored["toolsListChanged"] = true;
+            }
+
+            await WriteAsync(Notification("notifications/subscriptions/acknowledged", new JsonObject
+            {
+                ["_meta"] = new JsonObject { [MetaPrefix + "subscriptionId"] = id.DeepClone() },
+                ["notifications"] = honored,
+            })).ConfigureAwait(false);
+
+            if (wantsTools)
+            {
+                _subscriptions[id.ToJsonString()] = id.DeepClone();
+            }
+        }
+
+        private static JsonObject Notification(string method, JsonObject? parameters = null)
+        {
+            var notification = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
+            if (parameters != null)
+            {
+                notification["params"] = parameters;
+            }
+
+            return notification;
         }
 
         private JsonObject HandleInitialize(JsonObject? parameters)
         {
             var requested = GetString(parameters, "protocolVersion");
-            var version = requested != null && SupportedProtocolVersions.Contains(requested)
+            var version = requested != null && LegacyProtocolVersions.Contains(requested)
                 ? requested
-                : SupportedProtocolVersions[0];
-
-            var serverVersion = typeof(McpServer).Assembly.GetName().Version?.ToString() ?? "1.0.0";
+                : LegacyProtocolVersions[0];
+            SetClient(parameters?["clientInfo"] as JsonObject);
 
             return new JsonObject
             {
                 ["protocolVersion"] = version,
-                ["capabilities"] = new JsonObject
-                {
-                    ["tools"] = new JsonObject { ["listChanged"] = true },
-                },
-                ["serverInfo"] = new JsonObject
-                {
-                    ["name"] = "scriptor",
-                    ["title"] = "Scriptor",
-                    ["version"] = serverVersion,
-                },
-                ["instructions"] =
-                    "Scriptor runs user-authored C# automation routines. Each routine is exposed as its own tool; " +
-                    "its description names the script collection it belongs to. Routines can have side effects on the " +
-                    "user's machine (files, processes, network), so only run them when the user asks. " +
-                    $"Use {ListPlaylistsTool} / {RunPlaylistTool} for saved playlists and {ReloadScriptsTool} after script edits.",
+                ["capabilities"] = Capabilities(),
+                ["serverInfo"] = ServerInfo(),
+                ["instructions"] = Instructions(),
             };
+        }
+
+        private string Instructions()
+        {
+            var text =
+                "Scriptor runs user-authored C# automation routines. Each routine is exposed as its own tool; " +
+                "its description names the script collection it belongs to. Routines can have side effects on the " +
+                "user's machine (files, processes, network), so only run them when the user asks. " +
+                $"A call that takes longer than {_maxWait.TotalSeconds:0} seconds returns a runId and keeps running: follow it with " +
+                $"{GetRunTool}, or end it with {CancelRunTool}. Don't start the routine again while it is running. " +
+                $"{ListVariablesTool} shows the user's variables; write {{Name}} in an argument to use one. " +
+                $"{ListRunsTool} shows earlier runs. {ListPlaylistsTool} and {RunPlaylistTool} work with saved playlists.";
+            return _options.AllowMcpScriptEditing
+                ? text + $" To write a routine, look at an existing script with {ListScriptsTool} and {ReadScriptTool}, then save with {WriteScriptTool}, which refuses code that doesn't compile."
+                : text;
         }
 
         // ---------------------------------------------------------------- tools/list
@@ -225,43 +398,15 @@ namespace Scripts
                 tools.Add(BuildRoutineToolDefinition(tool));
             }
 
-            tools.Add(new JsonObject
+            foreach (var tool in BuildBuiltInTools())
             {
-                ["name"] = ListPlaylistsTool,
-                ["title"] = "List Scriptor playlists",
-                ["description"] = "List saved Scriptor playlists and the routines each one runs.",
-                ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
-                ["annotations"] = new JsonObject { ["readOnlyHint"] = true },
-            });
-
-            tools.Add(new JsonObject
-            {
-                ["name"] = RunPlaylistTool,
-                ["title"] = "Run a Scriptor playlist",
-                ["description"] = "Run a saved Scriptor playlist by name. Sequential items run in order; parallel groups run concurrently.",
-                ["inputSchema"] = new JsonObject
-                {
-                    ["type"] = "object",
-                    ["properties"] = new JsonObject
-                    {
-                        ["name"] = new JsonObject { ["type"] = "string", ["description"] = "Playlist name (case-insensitive)." },
-                    },
-                    ["required"] = new JsonArray("name"),
-                },
-            });
-
-            tools.Add(new JsonObject
-            {
-                ["name"] = ReloadScriptsTool,
-                ["title"] = "Reload Scriptor scripts",
-                ["description"] = "Recompile the scripts folder and refresh the routine tools. Returns compile diagnostics.",
-                ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
-            });
+                tools.Add(tool);
+            }
 
             return new JsonObject { ["tools"] = tools };
         }
 
-        private static JsonObject BuildRoutineToolDefinition(RoutineTool tool)
+        private JsonObject BuildRoutineToolDefinition(RoutineTool tool)
         {
             var properties = new JsonObject();
             var required = new JsonArray();
@@ -278,12 +423,7 @@ namespace Scripts
                 }
             }
 
-            var schema = new JsonObject
-            {
-                ["type"] = "object",
-                ["properties"] = properties,
-            };
-
+            var schema = Schema(properties);
             if (required.Count > 0)
             {
                 schema["required"] = required;
@@ -302,15 +442,28 @@ namespace Scripts
                 description.Append(' ').Append(tool.CollectionDescription!.Trim());
             }
 
-            description.Append(" Routine id: ").Append(Program.GetRoutineKey(tool.Routine)).Append('.');
-
-            return new JsonObject
+            var definition = new JsonObject
             {
                 ["name"] = tool.Name,
                 ["title"] = tool.Routine.Name,
                 ["description"] = description.ToString(),
                 ["inputSchema"] = schema,
             };
+
+            switch (_options.GetSafety(tool.Routine))
+            {
+                case RoutineSafety.ReadOnly:
+                    definition["annotations"] = new JsonObject { ["readOnlyHint"] = true };
+                    break;
+                case RoutineSafety.Normal:
+                    definition["annotations"] = new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = false };
+                    break;
+                case RoutineSafety.Destructive:
+                    definition["annotations"] = new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = true };
+                    break;
+            }
+
+            return definition;
         }
 
         private static JsonObject BuildParameterSchema(ScriptParameterDescriptor parameter)
@@ -323,11 +476,11 @@ namespace Scripts
             {
                 schema["type"] = "boolean";
             }
-            else if (type == typeof(int) || type == typeof(long))
+            else if (ParameterValues.IsInteger(type))
             {
                 schema["type"] = "integer";
             }
-            else if (type == typeof(double) || type == typeof(float) || type == typeof(decimal))
+            else if (ParameterValues.IsNumeric(type))
             {
                 schema["type"] = "number";
             }
@@ -355,7 +508,21 @@ namespace Scripts
                 }
             }
 
-            schema["title"] = GetDisplayName(parameter);
+            if (ParameterValues.IsNumeric(type) && ParameterValues.TryGetSlider(parameter.Usage, out var min, out var max, out _))
+            {
+                schema["minimum"] = min;
+                schema["maximum"] = max;
+            }
+
+            if (parameter.IsSecret())
+            {
+                schema["writeOnly"] = true;
+                notes.Add(parameter.GetDefaultText().Length > 0
+                    ? "Secret. The script has its own value, so leave this out unless the user gives a different one."
+                    : "Secret. Ask the user for it; never guess.");
+            }
+
+            schema["title"] = parameter.GetDisplayName();
 
             var description = string.Join(" ", new[] { parameter.Description?.Trim() }
                 .Concat(notes)
@@ -365,7 +532,7 @@ namespace Scripts
                 schema["description"] = description;
             }
 
-            var defaultNode = ToDefaultNode(type, parameter.DefaultValue);
+            var defaultNode = parameter.IsSecret() ? null : ToDefaultNode(type, parameter.DefaultValue);
             if (defaultNode != null)
             {
                 schema["default"] = defaultNode;
@@ -388,12 +555,12 @@ namespace Scripts
                     return JsonValue.Create(Convert.ToBoolean(value, CultureInfo.InvariantCulture));
                 }
 
-                if (type == typeof(int) || type == typeof(long))
+                if (ParameterValues.IsInteger(type))
                 {
                     return JsonValue.Create(Convert.ToInt64(value, CultureInfo.InvariantCulture));
                 }
 
-                if (type == typeof(double) || type == typeof(float) || type == typeof(decimal))
+                if (ParameterValues.IsNumeric(type))
                 {
                     return JsonValue.Create(Convert.ToDouble(value, CultureInfo.InvariantCulture));
                 }
@@ -420,7 +587,7 @@ namespace Scripts
 
         // ---------------------------------------------------------------- tools/call
 
-        private async Task<JsonNode> HandleToolCallAsync(JsonObject? parameters)
+        private async Task<JsonNode> HandleToolCallAsync(string requestKey, JsonObject? parameters)
         {
             var name = GetString(parameters, "name");
             if (string.IsNullOrWhiteSpace(name))
@@ -431,236 +598,67 @@ namespace Scripts
             var arguments = parameters?["arguments"] as JsonObject ?? new JsonObject();
             var progressToken = parameters?["_meta"]?["progressToken"]?.DeepClone();
 
-            switch (name)
-            {
-                case ListPlaylistsTool:
-                    return ListPlaylists();
-                case RunPlaylistTool:
-                    return await RunPlaylistAsync(GetString(arguments, "name"), progressToken).ConfigureAwait(false);
-                case ReloadScriptsTool:
-                    return ReloadScripts();
-            }
-
             var tool = GetRoutineTools().FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.Ordinal));
-            if (tool == null)
+            if (tool != null)
             {
-                throw new McpException(-32602, $"Unknown tool: {name}");
+                return TryStartRoutine(tool, arguments, out var run, out var error)
+                    ? await WaitForRunAsync(requestKey, run!, progressToken).ConfigureAwait(false)
+                    : error!;
             }
 
-            return await RunRoutineAsync(tool, arguments, progressToken).ConfigureAwait(false);
+            return await CallBuiltInToolAsync(name, requestKey, arguments, progressToken).ConfigureAwait(false)
+                ?? throw new McpException(-32602, $"Unknown tool: {name}");
         }
 
-        private async Task<JsonNode> RunRoutineAsync(RoutineTool tool, JsonObject arguments, JsonNode? progressToken)
+        private bool TryStartRoutine(RoutineTool tool, JsonObject arguments, out McpRun? run, out JsonNode? error)
         {
+            run = null;
+            error = null;
             var routine = tool.Routine;
-            var values = new List<object?>();
-            var errors = new List<string>();
 
-            for (var i = 0; i < routine.Parameters.Count; i++)
+            // Ignoring a misspelled argument could run the routine without, say, its dry-run switch.
+            var unknown = arguments.Select(pair => pair.Key)
+                .Where(key => !routine.Parameters.Where((parameter, i) => Matches(key, tool.ParameterKeys[i], parameter)).Any())
+                .ToList();
+            if (unknown.Count > 0)
             {
-                var parameter = routine.Parameters[i];
-                var raw = TryGetArgument(arguments, tool.ParameterKeys[i], parameter, out var supplied)
-                    ? supplied
-                    : Convert.ToString(parameter.DefaultValue, CultureInfo.InvariantCulture) ?? string.Empty;
-
-                if (!Program.TryConvert(parameter.ParameterType, raw, out var converted))
-                {
-                    errors.Add($"Invalid value '{raw}' for parameter '{tool.ParameterKeys[i]}' (expected {parameter.ParameterType.Name}).");
-                    continue;
-                }
-
-                values.Add(converted);
-            }
-
-            if (errors.Count > 0)
-            {
-                return ToolResult(string.Join("\n", errors), isError: true);
-            }
-
-            var scopeId = Guid.NewGuid().ToString("N");
-            using var capture = new LogCapture(scopeId, progressToken == null ? null : new Action<long, double, string>((n, p, m) => SendProgress(progressToken, n, p, m)));
-
-            var result = await _runtime.ExecuteRoutineAsync(routine, values, scopeId).ConfigureAwait(false);
-            var success = result.IsSuccess && result.Context.IsSuccess;
-
-            var text = new StringBuilder();
-            text.Append("Routine \"").Append(routine.Name).Append("\" ")
-                .Append(success ? "succeeded" : "failed")
-                .Append(" in ").Append(result.Duration.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)).Append("s.\n");
-            AppendLog(text, capture.GetLines());
-            if (result.Exception != null)
-            {
-                text.Append("\n--- Exception ---\n").Append(result.Exception);
-            }
-
-            return ToolResult(text.ToString(), isError: !success);
-        }
-
-        private JsonNode ListPlaylists()
-        {
-            var path = GetPlaylistPath();
-            if (!File.Exists(path))
-            {
-                return ToolResult($"No playlists file found at {path}.");
-            }
-
-            var playlists = Program.LoadPlaylists(path);
-            if (playlists.Count == 0)
-            {
-                return ToolResult($"No playlists found in {path}.");
-            }
-
-            var text = new StringBuilder();
-            text.Append("Playlists file: ").Append(path).Append('\n');
-            foreach (var playlist in playlists)
-            {
-                text.Append("\n- ").Append(playlist.Name).Append('\n');
-                foreach (var item in playlist.Items)
-                {
-                    if (item.Type == Program.PlaylistItemType.ParallelGroup)
-                    {
-                        text.Append("    [parallel] ").Append(item.DisplayName).Append('\n');
-                        foreach (var child in item.Children.Where(c => c.Type == Program.PlaylistItemType.Routine))
-                        {
-                            text.Append("        * ").Append(child.DisplayName).Append('\n');
-                        }
-                    }
-                    else
-                    {
-                        text.Append("    * ").Append(item.DisplayName).Append('\n');
-                    }
-                }
-            }
-
-            return ToolResult(text.ToString());
-        }
-
-        private async Task<JsonNode> RunPlaylistAsync(string? playlistName, JsonNode? progressToken)
-        {
-            if (string.IsNullOrWhiteSpace(playlistName))
-            {
-                return ToolResult("Missing required argument 'name'.", isError: true);
-            }
-
-            var path = GetPlaylistPath();
-            if (!File.Exists(path))
-            {
-                return ToolResult($"No playlists file found at {path}.", isError: true);
-            }
-
-            var playlist = Program.LoadPlaylists(path)
-                .FirstOrDefault(p => string.Equals(p.Name, playlistName, StringComparison.OrdinalIgnoreCase));
-            if (playlist == null)
-            {
-                return ToolResult($"Playlist '{playlistName}' not found in {path}. Use {ListPlaylistsTool} to see available playlists.", isError: true);
-            }
-
-            var snapshot = _runtime.CurrentSnapshot;
-            var routinesById = new Dictionary<string, ScriptRoutineDescriptor>(StringComparer.OrdinalIgnoreCase);
-            if (snapshot != null)
-            {
-                foreach (var routine in snapshot.Collections.SelectMany(c => c.Routines))
-                {
-                    routinesById[Program.GetRoutineKey(routine)] = routine;
-                }
-            }
-
-            var scopeId = Guid.NewGuid().ToString("N");
-            var summary = new ConcurrentQueue<string>();
-            using var capture = new LogCapture(scopeId, progressToken == null ? null : new Action<long, double, string>((n, p, m) => SendProgress(progressToken, n, p, m)));
-
-            var started = DateTimeOffset.Now;
-            var success = true;
-            foreach (var item in playlist.Items)
-            {
-                if (item.Type == Program.PlaylistItemType.ParallelGroup)
-                {
-                    var results = await Task.WhenAll(item.Children
-                            .Where(c => c.Type == Program.PlaylistItemType.Routine)
-                            .Select(child => RunPlaylistItemAsync(child, routinesById, scopeId, summary)))
-                        .ConfigureAwait(false);
-                    success &= results.All(r => r);
-                }
-                else
-                {
-                    success &= await RunPlaylistItemAsync(item, routinesById, scopeId, summary).ConfigureAwait(false);
-                }
-            }
-
-            var text = new StringBuilder();
-            text.Append("Playlist \"").Append(playlist.Name).Append("\" ")
-                .Append(success ? "succeeded" : "failed")
-                .Append(" in ").Append((DateTimeOffset.Now - started).TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)).Append("s.\n");
-            foreach (var line in summary)
-            {
-                text.Append(line).Append('\n');
-            }
-
-            AppendLog(text, capture.GetLines());
-            return ToolResult(text.ToString(), isError: !success);
-        }
-
-        private async Task<bool> RunPlaylistItemAsync(
-            Program.PlaylistItemDefinition item,
-            IReadOnlyDictionary<string, ScriptRoutineDescriptor> routinesById,
-            string scopeId,
-            ConcurrentQueue<string> summary)
-        {
-            if (string.IsNullOrWhiteSpace(item.RoutineId) || !routinesById.TryGetValue(item.RoutineId, out var routine))
-            {
-                summary.Enqueue($"  [FAILED] {item.DisplayName}: routine not found ({item.RoutineId ?? "<null>"}).");
+                error = ToolResult(
+                    $"Nothing was run. Unknown argument(s): {string.Join(", ", unknown)}. " +
+                    (tool.ParameterKeys.Count == 0 ? "This routine takes no arguments." : $"Valid arguments: {string.Join(", ", tool.ParameterKeys)}."),
+                    isError: true);
                 return false;
             }
 
-            var values = new List<object?>();
-            foreach (var parameter in routine.Parameters)
+            // A secret may fill the field it is meant for. Anywhere else it could end up in a file, a web address or a message.
+            var leak = arguments.Where(pair => pair.Value != null)
+                .SelectMany(pair => ScriptVariables.FindReferences(pair.Value!.ToString()).Select(name => (pair.Key, name)))
+                .FirstOrDefault(use => _runtime.Variables.IsSecret(use.name)
+                    && !routine.Parameters.Where((parameter, i) => Matches(use.Key, tool.ParameterKeys[i], parameter)).First().IsSecret());
+            if (leak.name != null)
             {
-                var displayName = GetDisplayName(parameter);
-                var raw = item.ParameterValues.TryGetValue(displayName, out var value)
-                    ? value
-                    : Convert.ToString(parameter.DefaultValue, CultureInfo.InvariantCulture) ?? string.Empty;
-
-                if (!Program.TryConvert(parameter.ParameterType, raw, out var converted))
-                {
-                    summary.Enqueue($"  [FAILED] {item.DisplayName}: invalid value '{raw}' for parameter '{displayName}'.");
-                    return false;
-                }
-
-                values.Add(converted);
+                error = ToolResult($"Nothing was run. {leak.name} is a secret, so it can only be used in a password field, not in {leak.Key}.", isError: true);
+                return false;
             }
 
-            var result = await _runtime.ExecuteRoutineAsync(routine, values, scopeId).ConfigureAwait(false);
-            var ok = result.IsSuccess && result.Context.IsSuccess;
-            summary.Enqueue(ok
-                ? $"  [OK] {routine.Name} ({result.Duration.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)}s)"
-                : $"  [FAILED] {routine.Name}: {result.Exception?.Message ?? "routine reported failure"}");
-            return ok;
-        }
-
-        private JsonNode ReloadScripts()
-        {
-            var result = _runtime.ReloadScripts();
-            var errors = result.Diagnostics
-                .Where(d => string.Equals(d.Severity, "Error", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            var text = new StringBuilder();
-            var routineCount = _runtime.CurrentSnapshot?.Collections.Sum(c => c.Routines.Count) ?? 0;
-            text.Append(result.Succeeded ? "Scripts reloaded. " : "Script compilation failed. ")
-                .Append(routineCount).Append(" routine(s) available.\n");
-
-            foreach (var diagnostic in errors.Take(50))
+            var keys = routine.Parameters.Select((parameter, i) => (parameter, key: tool.ParameterKeys[i])).ToDictionary(p => p.parameter, p => p.key);
+            if (!routine.TryBindArguments(parameter => GetArgument(arguments, keys[parameter], parameter), out var values, out var problems, _runtime.Variables.GetValues()))
             {
-                text.Append(diagnostic.Id).Append(": ").Append(diagnostic.Message);
-                if (!string.IsNullOrWhiteSpace(diagnostic.FilePath))
-                {
-                    text.Append(" (").Append(diagnostic.FilePath).Append(':').Append(diagnostic.Line).Append(':').Append(diagnostic.Column).Append(')');
-                }
-
-                text.Append('\n');
+                error = ToolResult("Nothing was run. " + string.Join("\n", problems), isError: true);
+                return false;
             }
 
-            return ToolResult(text.ToString(), isError: !result.Succeeded);
+            run = _runs.Start(routine.Name, "routine", async (current, token) =>
+            {
+                var result = await _runtime.ExecuteRoutineAsync(routine, values, current.Id, token).ConfigureAwait(false);
+                var text = new StringBuilder(current.GetOutput(MaxOutputChars));
+                if (result.Exception != null && !result.IsCanceled)
+                {
+                    text.Append("\n--- Exception ---\n").Append(Logger.Hide(result.Exception.ToString()));
+                }
+
+                return new McpRunOutcome(result.Status, text.ToString(), result.ErrorMessage == null ? null : Logger.Hide(result.ErrorMessage), result.Duration);
+            });
+            return true;
         }
 
         // ---------------------------------------------------------------- routine tool map
@@ -672,7 +670,7 @@ namespace Scripts
                 var snapshot = _runtime.CurrentSnapshot;
                 if (!ReferenceEquals(snapshot, _mappedSnapshot))
                 {
-                    _routineTools = BuildRoutineTools(snapshot);
+                    _routineTools = BuildRoutineTools(snapshot, _options);
                     _mappedSnapshot = snapshot;
                 }
 
@@ -680,7 +678,7 @@ namespace Scripts
             }
         }
 
-        private static List<RoutineTool> BuildRoutineTools(ScriptRuntimeSnapshot? snapshot)
+        private static List<RoutineTool> BuildRoutineTools(ScriptRuntimeSnapshot? snapshot, RoutineOptions options)
         {
             var tools = new List<RoutineTool>();
             if (snapshot == null)
@@ -689,9 +687,10 @@ namespace Scripts
             }
 
             var usedNames = new HashSet<string>(ReservedToolNames, StringComparer.OrdinalIgnoreCase);
-            foreach (var collection in snapshot.Collections)
+            // Ordering by type name keeps tool names and their order the same between compiles.
+            foreach (var collection in snapshot.Collections.OrderBy(c => c.CollectionType.FullName, StringComparer.Ordinal))
             {
-                foreach (var routine in collection.Routines)
+                foreach (var routine in collection.Routines.Where(routine => !options.IsHiddenFromMcp(collection, routine)))
                 {
                     var baseName = Sanitize(routine.Name, lowerCase: true, fallback: "routine", maxLength: MaxToolNameLength);
                     var name = baseName;
@@ -752,37 +751,18 @@ namespace Scripts
             return result.Length > maxLength ? result[..maxLength].TrimEnd('_') : result;
         }
 
-        private static bool TryGetArgument(JsonObject arguments, string key, ScriptParameterDescriptor parameter, out string value)
+        /// <summary>Accepts the schema key, the C# parameter name or the display name, in any case.</summary>
+        private static bool Matches(string supplied, string key, ScriptParameterDescriptor parameter)
         {
-            // Accept the schema key first, then the C# parameter name or the display name, case-insensitively.
-            var candidates = new[] { key, parameter.Name, GetDisplayName(parameter) };
-            foreach (var candidate in candidates)
-            {
-                foreach (var pair in arguments)
-                {
-                    if (!string.Equals(pair.Key, candidate, StringComparison.OrdinalIgnoreCase) || pair.Value == null)
-                    {
-                        continue;
-                    }
-
-                    if (pair.Value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text))
-                    {
-                        value = text;
-                        return true;
-                    }
-
-                    value = pair.Value.ToJsonString();
-                    return true;
-                }
-            }
-
-            value = string.Empty;
-            return false;
+            return string.Equals(supplied, key, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(supplied, parameter.Name, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(supplied, parameter.GetDisplayName(), StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string GetDisplayName(ScriptParameterDescriptor parameter)
+        private static string? GetArgument(JsonObject arguments, string key, ScriptParameterDescriptor parameter)
         {
-            return string.IsNullOrWhiteSpace(parameter.DisplayName) ? parameter.Name : parameter.DisplayName!;
+            var value = arguments.FirstOrDefault(pair => Matches(pair.Key, key, parameter)).Value;
+            return value is JsonValue text && text.TryGetValue<string>(out var str) ? str : value?.ToJsonString();
         }
 
         private string GetPlaylistPath()
@@ -794,25 +774,9 @@ namespace Scripts
 
         // ---------------------------------------------------------------- output helpers
 
-        private static void AppendLog(StringBuilder text, IReadOnlyList<string> lines)
+        private static JsonObject ToolResult(string text, bool isError = false, JsonObject? structured = null)
         {
-            if (lines.Count == 0)
-            {
-                return;
-            }
-
-            var log = string.Join("\n", lines);
-            if (log.Length > MaxOutputChars)
-            {
-                log = "... (earlier output truncated) ...\n" + log[^MaxOutputChars..];
-            }
-
-            text.Append("\n--- Log ---\n").Append(log).Append('\n');
-        }
-
-        private static JsonObject ToolResult(string text, bool isError = false)
-        {
-            return new JsonObject
+            var result = new JsonObject
             {
                 ["content"] = new JsonArray(new JsonObject
                 {
@@ -821,18 +785,53 @@ namespace Scripts
                 }),
                 ["isError"] = isError,
             };
+            if (structured != null)
+            {
+                result["structuredContent"] = structured;
+            }
+
+            return result;
         }
 
-        private void OnScriptsReloaded(object? sender, ScriptRuntimeSnapshot snapshot)
+        private void OnScriptsReloaded(object? sender, ScriptRuntimeSnapshot snapshot) => NotifyToolsChanged();
+
+        private void NotifyToolsChanged()
         {
             if (_initialized)
             {
-                _ = WriteAsync(new JsonObject
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["method"] = "notifications/tools/list_changed",
-                });
+                _ = WriteAsync(Notification("notifications/tools/list_changed"));
             }
+
+            foreach (var id in _subscriptions.Values)
+            {
+                _ = WriteAsync(Notification("notifications/tools/list_changed", new JsonObject
+                {
+                    ["_meta"] = new JsonObject { [MetaPrefix + "subscriptionId"] = id.DeepClone() },
+                }));
+            }
+        }
+
+        /// <summary>Picks up changes made in the GUI while the server is running.</summary>
+        private FileSystemWatcher WatchOptions()
+        {
+            var path = RoutineOptions.GetPath(_runtime.ScriptsRoot);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var watcher = new FileSystemWatcher(Path.GetDirectoryName(path)!, Path.GetFileName(path));
+            FileSystemEventHandler reload = (_, _) =>
+            {
+                lock (_toolGate)
+                {
+                    _options = RoutineOptions.Load(_runtime.ScriptsRoot);
+                    _mappedSnapshot = null;
+                }
+
+                NotifyToolsChanged();
+            };
+            watcher.Changed += reload;
+            watcher.Created += reload;
+            watcher.Renamed += (sender, e) => reload(sender, e);
+            watcher.EnableRaisingEvents = true;
+            return watcher;
         }
 
         private void SendProgress(JsonNode progressToken, long sequence, double percent, string message)
@@ -864,17 +863,19 @@ namespace Scripts
             });
         }
 
-        private Task SendErrorAsync(JsonNode? id, int code, string message)
+        private Task SendErrorAsync(JsonNode? id, int code, string message, JsonObject? details = null)
         {
+            var error = new JsonObject { ["code"] = code, ["message"] = message };
+            if (details != null)
+            {
+                error["data"] = details;
+            }
+
             return WriteAsync(new JsonObject
             {
                 ["jsonrpc"] = "2.0",
                 ["id"] = id?.DeepClone(),
-                ["error"] = new JsonObject
-                {
-                    ["code"] = code,
-                    ["message"] = message,
-                },
+                ["error"] = error,
             });
         }
 
@@ -918,69 +919,16 @@ namespace Scripts
 
         private sealed class McpException : Exception
         {
-            public McpException(int code, string message)
+            public McpException(int code, string message, JsonObject? details = null)
                 : base(message)
             {
                 Code = code;
+                Details = details;
             }
+
+            public JsonObject? Details { get; }
 
             public int Code { get; }
-        }
-
-        /// <summary>Collects Logger output written inside one execution scope.</summary>
-        private sealed class LogCapture : IDisposable
-        {
-            private readonly string _scopeId;
-            private readonly Action<long, double, string>? _onProgress;
-            private long _progressSequence;
-            private readonly List<string> _lines = new();
-            private readonly object _gate = new();
-
-            public LogCapture(string scopeId, Action<long, double, string>? onProgress)
-            {
-                _scopeId = scopeId;
-                _onProgress = onProgress;
-                Logger.EntryWritten += OnEntry;
-            }
-
-            public IReadOnlyList<string> GetLines()
-            {
-                lock (_gate)
-                {
-                    return _lines.ToList();
-                }
-            }
-
-            public void Dispose()
-            {
-                Logger.EntryWritten -= OnEntry;
-            }
-
-            private void OnEntry(Logger.LogEntry entry)
-            {
-                if (!string.Equals(entry.ScopeKey, _scopeId, StringComparison.Ordinal))
-                {
-                    return;
-                }
-
-                if (entry.IsProgress)
-                {
-                    _onProgress?.Invoke(Interlocked.Increment(ref _progressSequence), entry.ProgressValue ?? 0, entry.Message);
-                    return;
-                }
-
-                var prefix = entry.Level switch
-                {
-                    Logger.LogLevel.Warning => "[warn] ",
-                    Logger.LogLevel.Error => "[error] ",
-                    _ => string.Empty,
-                };
-
-                lock (_gate)
-                {
-                    _lines.Add(prefix + entry.Message.TrimEnd('\r', '\n'));
-                }
-            }
         }
     }
 }

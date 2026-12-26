@@ -6,7 +6,6 @@ using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
-using GUI.ViewModel;
 using Scripts.Scriptor.Conductor;
 
 namespace GUI
@@ -15,10 +14,11 @@ namespace GUI
     {
         private readonly List<PlaylistDefinition> _playlists;
         private readonly IReadOnlyList<ScriptRoutineDescriptor> _routines;
-        private readonly Func<ScriptRoutineDescriptor, string> _getRoutineKey;
+        private readonly Func<ScriptRoutineDescriptor, PlaylistItemDefinition> _createItem;
         private readonly Action<PlaylistDefinition?> _save;
         private readonly ComboBox _playlistSelector = new();
         private readonly ComboBox _routineSelector = new();
+        private readonly CheckBox _stopOnFailure = new() { Content = "Stop at the first failure" };
         private readonly ListBox _itemsList = new();
         private readonly TextBlock _emptyState = new();
         private readonly List<PlaylistEditorEntry> _entries = new();
@@ -28,19 +28,20 @@ namespace GUI
         public PlaylistEditorWindow(
             List<PlaylistDefinition> playlists,
             IReadOnlyList<ScriptRoutineDescriptor> routines,
-            Func<ScriptRoutineDescriptor, string> getRoutineKey,
             Action<PlaylistDefinition?> save,
-            PlaylistDefinition? selectedPlaylist = null,
-            ScriptRoutineDescriptor? routineToAdd = null)
+            Func<ScriptRoutineDescriptor, PlaylistItemDefinition> createItem,
+            PlaylistDefinition? selectedPlaylist = null)
         {
             _playlists = playlists;
             _routines = routines;
-            _getRoutineKey = getRoutineKey;
+            _createItem = createItem;
             _save = save;
             _selectedPlaylist = selectedPlaylist;
 
-            Title = "Edit Playlists";
-            Width = 760;
+            Title = "Edit playlists";
+            ShowInTaskbar = false;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Width = 780;
             Height = 620;
             MinWidth = 620;
             MinHeight = 460;
@@ -48,7 +49,7 @@ namespace GUI
             var root = new Grid
             {
                 Margin = new Thickness(16),
-                RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto"),
+                RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto"),
             };
 
             var playlistActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -62,49 +63,62 @@ namespace GUI
 
             var itemActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             _routineSelector.Width = 280;
+            _routineSelector.PlaceholderText = "Choose a routine";
             _routineSelector.ItemTemplate = new FuncDataTemplate<ScriptRoutineDescriptor>((routine, _) =>
-                new TextBlock { Text = routine.Name });
+                new TextBlock { Text = routine?.Name });
             _routineSelector.ItemsSource = _routines;
             itemActions.Children.Add(_routineSelector);
-            itemActions.Children.Add(CreateButton("Add Routine", (_, _) => AddRoutine()));
-            itemActions.Children.Add(CreateButton("Add Parallel Group", (_, _) => AddParallelGroup()));
+            itemActions.Children.Add(CreateButton("Add", (_, _) => AddRoutine()));
+            itemActions.Children.Add(CreateButton("Add group", (_, _) => AddParallelGroup()));
             itemActions.Children.Add(CreateButton("Remove", (_, _) => RemoveSelectedItem()));
-            itemActions.Children.Add(CreateButton("Move Up", (_, _) => MoveSelectedItem(-1)));
-            itemActions.Children.Add(CreateButton("Move Down", (_, _) => MoveSelectedItem(1)));
+            itemActions.Children.Add(CreateButton("Up", (_, _) => MoveSelectedItem(-1)));
+            itemActions.Children.Add(CreateButton("Down", (_, _) => MoveSelectedItem(1)));
             itemActions.Margin = new Thickness(0, 10, 0, 10);
-            Grid.SetRow(itemActions, 1);
+            Grid.SetRow(itemActions, 2);
             root.Children.Add(itemActions);
+
+            _stopOnFailure.Margin = new Thickness(0, 10, 0, 0);
+            _stopOnFailure.IsCheckedChanged += (_, _) =>
+            {
+                if (_selectedPlaylist != null && _selectedPlaylist.StopOnFailure != _stopOnFailure.IsChecked)
+                {
+                    _selectedPlaylist.StopOnFailure = _stopOnFailure.IsChecked == true;
+                    _save(_selectedPlaylist);
+                }
+            };
+            Grid.SetRow(_stopOnFailure, 1);
+            root.Children.Add(_stopOnFailure);
 
             _itemsList.SelectionChanged += (_, _) => _selectedEntry = _itemsList.SelectedItem as PlaylistEditorEntry;
             _itemsList.ItemTemplate = new FuncDataTemplate<PlaylistEditorEntry>((entry, _) =>
                 new TextBlock
                 {
-                    Text = entry.Label,
-                    Margin = new Thickness(entry.Depth * 22, 6, 6, 6),
+                    Text = entry?.Label,
+                    Margin = new Thickness((entry?.Depth ?? 0) * 22, 6, 6, 6),
                 });
 
-            _emptyState.Text = "Create a playlist, then add routines or a parallel group.";
-            _emptyState.Foreground = Brushes.Gray;
+            _emptyState.Text = "Choose a routine above and add it.";
+            _emptyState.Classes.Add("muted");
             _emptyState.HorizontalAlignment = HorizontalAlignment.Center;
             _emptyState.VerticalAlignment = VerticalAlignment.Center;
             var itemHost = new Grid();
             itemHost.Children.Add(_itemsList);
             itemHost.Children.Add(_emptyState);
-            Grid.SetRow(itemHost, 2);
+            Grid.SetRow(itemHost, 3);
             root.Children.Add(itemHost);
 
             var help = new TextBlock
             {
-                Text = "Routines run in listed order. Routines inside a parallel group start together. Select a group before adding a routine to it.",
-                Foreground = Brushes.Gray,
+                Text = "Routines run from top to bottom. The ones in a group run at the same time: select the group, then add routines to it. To change a routine's values, close this and select it in the sidebar.",
                 TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0),
             };
-            Grid.SetRow(help, 3);
+            help.Classes.Add("muted");
+            Grid.SetRow(help, 4);
             root.Children.Add(help);
 
             Content = root;
             RefreshPlaylists();
-            _routineSelector.SelectedItem = routineToAdd;
         }
 
         public string? SelectedPlaylistName => _selectedPlaylist?.Name;
@@ -122,7 +136,7 @@ namespace GUI
             _playlistSelector.ItemsSource = null;
             _playlistSelector.ItemsSource = _playlists;
             _playlistSelector.ItemTemplate = new FuncDataTemplate<PlaylistDefinition>((playlist, _) =>
-                new TextBlock { Text = playlist.Name });
+                new TextBlock { Text = playlist?.Name });
 
             var playlist = selectPlaylist ?? _selectedPlaylist ?? _playlists.FirstOrDefault();
             _playlistSelector.SelectedItem = playlist;
@@ -132,6 +146,8 @@ namespace GUI
         private void SelectPlaylist(PlaylistDefinition? playlist, string? selectItemId = null)
         {
             _selectedPlaylist = playlist;
+            _stopOnFailure.IsEnabled = playlist != null;
+            _stopOnFailure.IsChecked = playlist?.StopOnFailure == true;
             _entries.Clear();
 
             if (playlist != null)
@@ -165,8 +181,8 @@ namespace GUI
 
         private void CreatePlaylist()
         {
-            var name = GetUniquePlaylistName("New Playlist");
-            var playlist = new PlaylistDefinition { Name = name };
+            var name = GetUniquePlaylistName("New playlist");
+            var playlist = new PlaylistDefinition { Name = name, StopOnFailure = true };
             _playlists.Add(playlist);
             PersistAndRefresh(playlist);
         }
@@ -178,7 +194,7 @@ namespace GUI
                 return;
             }
 
-            var name = await PlaylistNameDialog.ShowAsync(this, "Rename Playlist", _selectedPlaylist.Name);
+            var name = await Dialogs.AskTextAsync(this, "Rename playlist", _selectedPlaylist.Name);
             if (name == null || string.Equals(name, _selectedPlaylist.Name, StringComparison.Ordinal))
             {
                 return;
@@ -187,7 +203,7 @@ namespace GUI
             if (_playlists.Any(playlist => !ReferenceEquals(playlist, _selectedPlaylist)
                 && string.Equals(playlist.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                await PlaylistNameDialog.ShowMessageAsync(this, "Playlist names must be unique.");
+                await Dialogs.ShowMessageAsync(this, "That name is taken", "Playlist names have to be different from each other.");
                 return;
             }
 
@@ -202,13 +218,14 @@ namespace GUI
                 return;
             }
 
-            var delete = await PlaylistNameDialog.ConfirmAsync(this, $"Delete playlist '{_selectedPlaylist.Name}'?");
+            var delete = await Dialogs.ConfirmAsync(this, $"Delete the playlist {_selectedPlaylist.Name}?", "The routines in it are not affected.", "Delete", danger: true);
             if (!delete)
             {
                 return;
             }
 
             _playlists.Remove(_selectedPlaylist);
+            _selectedPlaylist = null;
             PersistAndRefresh();
         }
 
@@ -219,16 +236,7 @@ namespace GUI
                 return;
             }
 
-            var item = new PlaylistItemDefinition
-            {
-                Type = PlaylistItemType.Routine,
-                DisplayName = routine.Name,
-                RoutineId = _getRoutineKey(routine),
-                ParameterValues = routine.Parameters.ToDictionary(
-                    parameter => parameter.DisplayName ?? parameter.Name,
-                    parameter => parameter.DefaultValue?.ToString() ?? string.Empty,
-                    StringComparer.OrdinalIgnoreCase),
-            };
+            var item = _createItem(routine);
 
             if (_selectedEntry?.Item.Type == PlaylistItemType.ParallelGroup)
             {
@@ -252,7 +260,7 @@ namespace GUI
             var group = new PlaylistItemDefinition
             {
                 Type = PlaylistItemType.ParallelGroup,
-                DisplayName = GetUniqueGroupName(_selectedPlaylist, "Parallel Routines"),
+                DisplayName = GetUniqueGroupName(_selectedPlaylist, "Together"),
             };
             _selectedPlaylist.Items.Add(group);
             PersistAndRefresh(_selectedPlaylist, group.Id);
@@ -335,7 +343,7 @@ namespace GUI
                 ParentGroup = parentGroup;
                 Depth = depth;
                 Label = item.Type == PlaylistItemType.ParallelGroup
-                    ? $"Parallel: {item.DisplayName}"
+                    ? $"{item.DisplayName} (at the same time)"
                     : item.DisplayName;
             }
 

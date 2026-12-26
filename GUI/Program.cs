@@ -7,9 +7,14 @@ namespace GUI
 {
     internal static class Program
     {
-        public static void Main(string[] args)
+        public static int Main(string[] args)
         {
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            if (args.Length > 2 && args[0] == VisualStudio.Switch)
+            {
+                return VisualStudio.RunHelper(args);
+            }
+
+            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
 
         public static bool StartMinimized { get; private set; }

@@ -1,170 +1,261 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:c="using:GUI.Controls"
         x:Class="GUI.MainWindow"
-        Width="1240"
-        Height="820"
-        Background="#1E1E1E"
-        Foreground="#D4D4D4"
+        Width="1280"
+        Height="860"
+        MinWidth="820"
+        MinHeight="560"
         Icon="avares://GUI/Assets/Scriptor_Icon_Pack/Scriptor.ico"
-        Title="Scriptor GUI">
-  <Window.Styles>
-    <Style Selector="Button">
-      <Setter Property="CornerRadius" Value="4" />
-      <Setter Property="Padding" Value="12,8" />
-      <Setter Property="Background" Value="#2D2D30" />
-      <Setter Property="BorderBrush" Value="#3F3F46" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="Foreground" Value="#D4D4D4" />
-    </Style>
-    <Style Selector="Button:pointerover">
-      <Setter Property="Background" Value="#3E3E42" />
-    </Style>
-    <Style Selector="TextBox">
-      <Setter Property="Background" Value="#252526" />
-      <Setter Property="Foreground" Value="#D4D4D4" />
-      <Setter Property="BorderBrush" Value="#3F3F46" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="Padding" Value="8,6" />
-      <Setter Property="CornerRadius" Value="3" />
-    </Style>
-    <Style Selector="TreeView">
-      <Setter Property="Background" Value="#252526" />
-    </Style>
-  </Window.Styles>
-  <Grid RowDefinitions="Auto,Auto,*,6,320,Auto" ColumnDefinitions="*">
-    <Grid Grid.Row="0" RowDefinitions="Auto,Auto">
-      <Border Grid.Row="0" Background="#2D2D30" BorderBrush="#3F3F46" BorderThickness="0,0,0,1" Padding="8">
-        <StackPanel Orientation="Horizontal" Spacing="8">
-          <Button x:Name="ReloadButton" Content="Reload Scripts" />
-          <Button x:Name="RunButton" Content="Run Selected" />
-          <Button x:Name="NewPlaylistButton" Content="New Playlist" />
-          <Button x:Name="EditPlaylistsButton" Content="Edit Playlists" />
-          <Button x:Name="GenerateProjectButton" Content="Generate Project" />
-          <Button x:Name="SettingsButton" Content="Settings" />
+        Title="Scriptor">
+  <Panel x:Name="Root">
+  <Border x:Name="Backdrop" Background="{DynamicResource DeskBrush}" IsHitTestVisible="False" />
+  <!-- Soft lights behind the glass -->
+  <Canvas x:Name="Lights" IsHitTestVisible="False" ClipToBounds="True" Opacity="0.6">
+    <Ellipse Canvas.Left="-120" Canvas.Top="-160" Width="560" Height="460" Opacity="0.35">
+      <Ellipse.Fill>
+        <RadialGradientBrush><GradientStop Offset="0" Color="#8838C8FF" /><GradientStop Offset="1" Color="#0038C8FF" /></RadialGradientBrush>
+      </Ellipse.Fill>
+    </Ellipse>
+    <Ellipse Canvas.Right="-160" Canvas.Bottom="-180" Width="620" Height="520" Opacity="0.35">
+      <Ellipse.Fill>
+        <RadialGradientBrush><GradientStop Offset="0" Color="#88A060FF" /><GradientStop Offset="1" Color="#00A060FF" /></RadialGradientBrush>
+      </Ellipse.Fill>
+    </Ellipse>
+  </Canvas>
+  <Grid ColumnDefinitions="310,10,*" RowDefinitions="48,*,Auto" Margin="16,0,16,0">
+
+    <Grid Grid.ColumnSpan="3" ColumnDefinitions="*,Auto" Background="Transparent" PointerPressed="TitleStrip_PointerPressed">
+      <StackPanel Orientation="Horizontal" Spacing="10" Margin="6,0" VerticalAlignment="Center">
+        <Image Source="avares://GUI/Assets/Scriptor_Icon_Pack/Scriptor_32x32.png" Width="22" Height="22" />
+        <TextBlock x:Name="TitleText" Classes="heading" Text="Scriptor" VerticalAlignment="Center" />
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="9" Margin="0,0,4,0" VerticalAlignment="Center">
+        <Button x:Name="ReloadButton" Classes="jewel tiny emerald" ToolTip.Tip="Reload scripts (Ctrl+R)" AutomationProperties.Name="Reload scripts">
+          <PathIcon Data="{StaticResource ReloadIcon}" />
+        </Button>
+        <Button x:Name="SettingsButton" Classes="jewel tiny" ToolTip.Tip="Settings (Ctrl+,)" AutomationProperties.Name="Settings">
+          <PathIcon Data="{StaticResource SettingsIcon}" />
+        </Button>
+        <Button Classes="jewel tiny amethyst" ToolTip.Tip="More" AutomationProperties.Name="More">
+          <PathIcon Data="{StaticResource MoreIcon}" />
+          <Button.Flyout>
+            <MenuFlyout Placement="BottomEdgeAlignedRight">
+              <MenuItem x:Name="QuickCommandItem" Header="Quick command" InputGesture="Win+Alt+S" />
+              <Separator />
+              <MenuItem x:Name="NewPlaylistItem" Header="New playlist" />
+              <MenuItem x:Name="EditPlaylistsItem" Header="Edit playlists" />
+              <MenuItem x:Name="EditCommandsItem" Header="Edit commands" />
+              <Separator />
+              <MenuItem x:Name="NewScriptItem" Header="New script" />
+              <MenuItem x:Name="OpenFolderItem" Header="Open scripts folder" />
+              <MenuItem x:Name="OpenVisualStudioItem" Header="Open scripts in Visual Studio" />
+              <MenuItem x:Name="AttachDebuggerItem" Header="Debug with Visual Studio" ToolTip.Tip="Attaches Visual Studio to this window, so breakpoints in your scripts stop when you run them here" />
+              <Separator />
+              <MenuItem x:Name="HiddenItem" Header="Hidden and deleted" />
+            </MenuFlyout>
+          </Button.Flyout>
+        </Button>
+        <StackPanel x:Name="CaptionButtons" Orientation="Horizontal" Spacing="9">
+          <Border Width="1" Height="18" Background="{DynamicResource LineBrush}" Margin="4,0" />
+          <Button Classes="jewel tiny emerald" Click="Minimize_Click" ToolTip.Tip="Minimize" AutomationProperties.Name="Minimize"><PathIcon Data="{StaticResource MinimizeIcon}" /></Button>
+          <Button Classes="jewel tiny topaz" Click="Maximize_Click" ToolTip.Tip="Maximize or restore" AutomationProperties.Name="Maximize or restore"><PathIcon Data="{StaticResource MaximizeIcon}" /></Button>
+          <Button Classes="jewel tiny ruby" Click="Close_Click" ToolTip.Tip="Close" AutomationProperties.Name="Close"><PathIcon Data="{StaticResource CrossIcon}" /></Button>
         </StackPanel>
-      </Border>
-
-      <Border x:Name="CompilationWarningBanner"
-              Grid.Row="1"
-              IsVisible="False"
-              Background="#5C1F24"
-              BorderBrush="#F44747"
-              BorderThickness="0,0,0,1"
-              Padding="8,6">
-        <TextBlock x:Name="CompilationWarningBannerText"
-                   Foreground="#FFFFFF"
-                   TextWrapping="Wrap" />
-      </Border>
+      </StackPanel>
     </Grid>
 
-    <Grid Grid.Row="2" ColumnDefinitions="360,Auto,*" Margin="10">
-      <Border Grid.Column="0" Background="#252526" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="8" Padding="10" Margin="0,0,6,0">
-        <Grid RowDefinitions="*,Auto,120">
-          <Grid Grid.Row="0" RowDefinitions="Auto,*">
-            <TextBlock Grid.Row="0" Text="Operations" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-            <TreeView Grid.Row="1" x:Name="CollectionsTree" DoubleTapped="CommandTreeItem_DoubleTapped">
-              <TreeView.ItemTemplate>
-                <TreeDataTemplate ItemsSource="{Binding Children}">
-                  <StackPanel Orientation="Horizontal"
-                              Spacing="6"
-                              DragDrop.AllowDrop="True"
-                              PointerPressed="PlaylistTreeItem_PointerPressed"
-                              PointerMoved="PlaylistTreeItem_PointerMoved"
-                              PointerReleased="PlaylistTreeItem_PointerReleased"
-                              DragDrop.DragOver="PlaylistTreeItem_DragOver"
-                              DragDrop.Drop="PlaylistTreeItem_Drop">
-                    <Image Width="16"
-                           Height="16"
-                           Source="{Binding Icon}"
-                           IsVisible="{Binding HasIcon}" />
-                    <TextBlock Text="{Binding Name}"
-                               ToolTip.Tip="{Binding Description}" />
-                  </StackPanel>
-                </TreeDataTemplate>
-              </TreeView.ItemTemplate>
-            </TreeView>
-          </Grid>
+    <!-- Everything that can be run -->
+    <Border Grid.Row="1" Classes="glass" Padding="12,14,8,10">
+    <Grid RowDefinitions="Auto,*">
+      <TextBox x:Name="SearchBox" Watermark="Search (Ctrl+F)" Margin="0,0,4,8" />
 
-          <TextBlock Grid.Row="1" Text="Collection Description" FontWeight="SemiBold" Margin="0,8,0,6" />
-          <Border Grid.Row="2" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="6" Padding="8" Background="#1E1E1E">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <TextBlock x:Name="CollectionDescription" TextWrapping="Wrap" />
-            </ScrollViewer>
-          </Border>
-        </Grid>
-      </Border>
-
-      <GridSplitter Grid.Column="1"
-                    Width="6"
-                    HorizontalAlignment="Stretch"
-                    VerticalAlignment="Stretch"
-                    Background="#007ACC"
-                    ShowsPreview="False"
-                    ResizeDirection="Columns"
-                    ResizeBehavior="PreviousAndNext" />
-
-      <Border Grid.Column="2" Background="#252526" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="8" Padding="10" Margin="6,0,0,0">
-        <Grid RowDefinitions="Auto,*,Auto,Auto">
-          <TextBlock Text="Routine Configuration" FontSize="16" FontWeight="SemiBold" />
-          <Border Grid.Row="1" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="6" Padding="8" Margin="0,8,0,8" Background="#1E1E1E">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <StackPanel x:Name="ParameterPanel" />
-            </ScrollViewer>
-          </Border>
-          <Border Grid.Row="2" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="6" Padding="8" Height="120" Margin="0,0,0,8" Background="#1E1E1E">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <TextBlock x:Name="RoutineDescription" TextWrapping="Wrap" />
-            </ScrollViewer>
-          </Border>
-          <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button x:Name="RunSelectedButton" Content="Run" />
-          </StackPanel>
-        </Grid>
-      </Border>
-    </Grid>
-
-    <GridSplitter Grid.Row="3"
-                  Height="6"
-                  HorizontalAlignment="Stretch"
-                  VerticalAlignment="Stretch"
-                  Background="#007ACC"
-                  ShowsPreview="False"
-                  ResizeDirection="Rows"
-                  ResizeBehavior="PreviousAndNext" />
-
-    <Border Grid.Row="4" Background="#252526" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="8" Padding="10" Margin="10,0,10,10">
-      <Grid RowDefinitions="Auto,*">
-        <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,8">
-          <TextBlock Text="Run Log" FontSize="16" FontWeight="SemiBold" />
-          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-            <Button x:Name="CopyRunLogButton" Content="Copy Run Log" Padding="8,4" />
-            <Button Content="Clear Run Log" Click="ClearRunLogMenuItem_Click" Padding="8,4" />
-          </StackPanel>
-        </Grid>
-        <Grid Grid.Row="1" RowDefinitions="Auto,*">
-          <Border Grid.Row="0" BorderThickness="1" BorderBrush="#3F3F46" CornerRadius="4" Padding="6" Background="#1E1E1E">
-            <Grid ColumnDefinitions="26,*,120,120">
-              <TextBlock Grid.Column="0" Text="" />
-              <TextBlock Grid.Column="1" Text="Details" FontWeight="SemiBold" />
-              <TextBlock Grid.Column="2" Text="Status" FontWeight="SemiBold" HorizontalAlignment="Center" />
-              <TextBlock Grid.Column="3" Text="Time" FontWeight="SemiBold" HorizontalAlignment="Center" />
+      <TreeView Grid.Row="1" x:Name="CollectionsTree" ScrollViewer.HorizontalScrollBarVisibility="Disabled" DoubleTapped="TreeItem_DoubleTapped">
+        <TreeView.ItemTemplate>
+          <TreeDataTemplate ItemsSource="{Binding Children}">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto"
+                  Background="Transparent"
+                  DragDrop.AllowDrop="True"
+                  PointerPressed="PlaylistTreeItem_PointerPressed"
+                  PointerMoved="PlaylistTreeItem_PointerMoved"
+                  PointerReleased="PlaylistTreeItem_PointerReleased"
+                  DragDrop.DragOver="PlaylistTreeItem_DragOver"
+                  DragDrop.Drop="PlaylistTreeItem_Drop"
+                  ToolTip.Tip="{Binding Tip}"
+                  ToolTip.ShowDelay="700">
+              <Image Width="15" Height="15" Margin="0,0,8,0" Source="{Binding Picture}" IsVisible="{Binding HasPicture}" />
+              <PathIcon Grid.Column="1" Width="13" Height="13" Margin="0,0,8,0" Data="{Binding Icon}" Foreground="{DynamicResource LinkBrush}" IsVisible="{Binding HasIcon}" />
+              <TextBlock Grid.Column="2" Text="{Binding Name}" FontWeight="{Binding Weight}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+              <PathIcon Grid.Column="3" Width="12" Height="12" Margin="6,0,2,0" Data="{StaticResource WarningIcon}" Foreground="{DynamicResource WarnBrush}" IsVisible="{Binding IsDestructive}" />
+              <TextBlock Grid.Column="4" Classes="muted" Text="{Binding Count}" Margin="8,0,12,0" VerticalAlignment="Center" />
             </Grid>
-          </Border>
-          <ScrollViewer x:Name="RunLogScrollViewer" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,6,0,0">
-            <ScrollViewer.ContextMenu>
-              <ContextMenu>
-                <MenuItem Header="Copy Run Log" Click="CopyRunLogButton_Click" />
-                <MenuItem Header="Clear Run Log" Click="ClearRunLogMenuItem_Click" />
-              </ContextMenu>
-            </ScrollViewer.ContextMenu>
-            <StackPanel x:Name="RunLogRowsPanel" Spacing="4" />
-          </ScrollViewer>
-        </Grid>
-      </Grid>
+          </TreeDataTemplate>
+        </TreeView.ItemTemplate>
+      </TreeView>
+      <TextBlock Grid.Row="1" x:Name="NoMatches" Classes="muted" IsVisible="False" Margin="8,8,8,0" VerticalAlignment="Top" TextWrapping="Wrap" />
+    </Grid>
     </Border>
 
-    <Border Grid.Row="5" Background="#2D2D30" BorderThickness="1" BorderBrush="#3F3F46" Padding="6" Margin="10,0,10,10" Height="34" CornerRadius="6">
-      <TextBlock x:Name="ScriptPathStatus" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-    </Border>
+    <GridSplitter Grid.Row="1" Grid.Column="1" ResizeDirection="Columns" />
+
+    <Grid Grid.Row="1" Grid.Column="2" RowDefinitions="Auto,3*,12,2*">
+      <Border x:Name="CompilationWarningBanner" IsVisible="False" Background="{DynamicResource BadFillBrush}" CornerRadius="12" BorderBrush="{DynamicResource BadBrush}" BorderThickness="1" Padding="14,8" Margin="0,0,0,12">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <PathIcon Data="{StaticResource WarningIcon}" Foreground="{DynamicResource BadBrush}" Margin="0,0,10,0" />
+          <TextBlock Grid.Column="1" x:Name="CompilationWarningBannerText" TextWrapping="Wrap" VerticalAlignment="Center" />
+          <Button Grid.Column="2" x:Name="ShowErrorsButton" Content="Show errors" Margin="12,0,0,0" />
+        </Grid>
+      </Border>
+
+      <!-- The page: what is selected, and its values -->
+      <Border Grid.Row="1" Classes="glass">
+          <Panel>
+            <Grid x:Name="DetailsView" RowDefinitions="Auto,*" IsVisible="False">
+              <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" Margin="24,18,24,14">
+                <StackPanel Spacing="4">
+                  <TextBlock x:Name="ItemTitle" Classes="title" TextWrapping="Wrap" />
+                  <TextBlock x:Name="ItemContext" Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Top" Margin="16,0,0,0">
+                  <ToggleButton x:Name="FavoriteButton" Classes="icon" VerticalAlignment="Center" ToolTip.Tip="Favorite" AutomationProperties.Name="Favorite">
+                    <PathIcon Data="{StaticResource StarIcon}" />
+                  </ToggleButton>
+                  <Button x:Name="EditItemButton" Content="Edit" VerticalAlignment="Center" />
+                  <Button x:Name="StopSelectedButton" Classes="jewel ruby" IsVisible="False" ToolTip.Tip="Stop (Shift+F5)" AutomationProperties.Name="Stop">
+                    <PathIcon Data="{StaticResource StopIcon}" />
+                  </Button>
+                  <Button x:Name="RunButton" Classes="jewel emerald" ToolTip.Tip="Run (F5)" AutomationProperties.Name="Run">
+                    <PathIcon Data="{StaticResource PlayIcon}" />
+                  </Button>
+                </StackPanel>
+                <SelectableTextBlock Grid.Row="1" Grid.ColumnSpan="2" x:Name="ItemDescription" TextWrapping="Wrap" MaxWidth="720" HorizontalAlignment="Left" LineHeight="20" Margin="0,12,0,0" />
+              </Grid>
+              <ScrollViewer Grid.Row="1" Padding="24,0,24,20">
+                <Grid RowDefinitions="Auto,Auto">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MaxWidth="900" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel x:Name="ParameterPanel" />
+                  <Button Grid.Row="1" x:Name="ResetValuesButton" Classes="link" Content="Reset to the script's values" IsVisible="False" Margin="0,6,0,0" />
+                </Grid>
+              </ScrollViewer>
+            </Grid>
+
+            <StackPanel x:Name="WelcomeView" Margin="24,18,24,20" Spacing="6">
+              <TextBlock x:Name="WelcomeTitle" Classes="title" Text="Choose something to run" />
+              <TextBlock x:Name="WelcomeText" Classes="muted" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" LineHeight="20" />
+              <StackPanel x:Name="WelcomeRecent" Spacing="2" Margin="0,14,0,0" HorizontalAlignment="Left" />
+            </StackPanel>
+          </Panel>
+      </Border>
+
+      <GridSplitter Grid.Row="2" ResizeDirection="Rows" />
+
+      <!-- What has been run -->
+      <Border Grid.Row="3" Classes="glass" Padding="16,6,12,10">
+      <TabControl x:Name="BottomTabs">
+        <TabItem Header="Runs">
+          <Grid ColumnDefinitions="290,6,*">
+            <Grid RowDefinitions="Auto,*">
+              <StackPanel Orientation="Horizontal" Spacing="14" Margin="10,0,0,6">
+                <CheckBox x:Name="FailedOnlyBox" Content="Failed only" MinHeight="0" />
+                <Button x:Name="ClearRunsButton" Classes="link" Content="Clear finished" VerticalAlignment="Center" />
+              </StackPanel>
+              <ListBox Grid.Row="1" x:Name="RunsList">
+                <ListBox.ItemTemplate>
+                  <DataTemplate>
+                    <Grid ColumnDefinitions="24,*,Auto" RowDefinitions="Auto,Auto">
+                      <c:RunningBlocks Brush="{DynamicResource BlockBrush}" IsVisible="{Binding IsRunning}" HorizontalAlignment="Left" />
+                      <PathIcon Data="{StaticResource CheckIcon}" Foreground="{DynamicResource GoodBrush}" IsVisible="{Binding IsGood}" HorizontalAlignment="Left" />
+                      <PathIcon Data="{StaticResource CrossIcon}" Foreground="{DynamicResource BadBrush}" IsVisible="{Binding IsBad}" HorizontalAlignment="Left" />
+                      <PathIcon Data="{StaticResource StopIcon}" Foreground="{DynamicResource MutedBrush}" IsVisible="{Binding IsStopped}" HorizontalAlignment="Left" />
+                      <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Column="2" Classes="muted" Text="{Binding DurationText}" Margin="8,0,0,0" />
+                      <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Classes="muted" FontSize="12" Text="{Binding ListDetail}" TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock Grid.Row="1" x:Name="NoRuns" Classes="muted" Text="Runs appear here, with their output. That includes runs started from the command line and by AI assistants." TextWrapping="Wrap" Margin="10,6" VerticalAlignment="Top" />
+            </Grid>
+            <GridSplitter Grid.Column="1" ResizeDirection="Columns" />
+            <Border Grid.Column="2" Background="{DynamicResource FieldBrush}" CornerRadius="12">
+              <Panel>
+              <TextBlock Classes="muted" Text="Select a run to see its output." Margin="16,12" IsVisible="{Binding !#RunDetails.IsVisible}" />
+              <Grid x:Name="RunDetails" RowDefinitions="Auto,Auto,Auto,*" IsVisible="False">
+                <Grid ColumnDefinitions="*,Auto" Margin="16,10,10,8">
+                  <StackPanel Spacing="1">
+                    <TextBlock Classes="heading" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Classes="muted" Text="{Binding Summary}" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                    <Button x:Name="ShowValuesButton" Content="Values" IsVisible="{Binding HasParameters}">
+                      <Button.Flyout>
+                        <Flyout Placement="BottomEdgeAlignedRight">
+                          <SelectableTextBlock Text="{Binding ParameterText}" MaxWidth="520" TextWrapping="Wrap" />
+                        </Flyout>
+                      </Button.Flyout>
+                    </Button>
+                    <Button x:Name="CopyRunButton" Content="Copy" />
+                    <Button x:Name="RunAgainButton" Content="Run again" IsVisible="{Binding CanRunAgain}" />
+                    <Button x:Name="StopRunButton" Content="Stop" IsVisible="{Binding IsRunning}" IsEnabled="{Binding CanStop}" />
+                  </StackPanel>
+                </Grid>
+                <SelectableTextBlock Grid.Row="1" Text="{Binding Error}" Foreground="{DynamicResource BadBrush}" IsVisible="{Binding HasError}" TextWrapping="Wrap" MaxLines="4" Margin="16,0,16,8" />
+                <ScrollViewer Grid.Row="2" MaxHeight="130">
+                  <ItemsControl ItemsSource="{Binding Channels}" Margin="8,0,16,4">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate>
+                        <Button Classes="task" Classes.selected="{Binding IsSelected}" Click="Task_Click" ToolTip.Tip="Show only this task's output, or everything again">
+                          <Grid ColumnDefinitions="Auto,*,180,44,64">
+                            <TextBlock Text="{Binding Name}" FontWeight="Medium" MaxWidth="220" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Message}" TextTrimming="CharacterEllipsis" Margin="12,0,0,0" />
+                            <ProgressBar Grid.Column="2" Classes="liquid" Classes.done="{Binding IsDone}" Maximum="100" Value="{Binding Value}" VerticalAlignment="Center" Margin="12,0,0,0" />
+                            <TextBlock Grid.Column="3" Text="{Binding Percent}" HorizontalAlignment="Right" />
+                            <TextBlock Grid.Column="4" Classes="muted" Text="{Binding DurationText}" HorizontalAlignment="Right" />
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+                <ListBox Grid.Row="3" x:Name="RunLines" Classes="log" ItemsSource="{Binding Lines}" SelectionMode="Multiple" Margin="8,0,0,8"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Classes="muted" Text="{Binding TimeText}" IsVisible="{Binding HasTime}" />
+                        <TextBlock Foreground="{DynamicResource LinkBrush}" Text="{Binding Task}" IsVisible="{Binding HasTask}" />
+                        <TextBlock Text="{Binding Text}" Classes.warn="{Binding IsWarning}" Classes.bad="{Binding IsError}" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+              </Panel>
+            </Border>
+          </Grid>
+        </TabItem>
+        <TabItem Header="Messages">
+          <Border Background="{DynamicResource FieldBrush}" CornerRadius="12">
+            <ListBox x:Name="MessagesList" Classes="log" SelectionMode="Multiple" Margin="8">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding Text}" TextWrapping="Wrap" Classes.warn="{Binding IsWarning}" Classes.bad="{Binding IsError}" />
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+        </TabItem>
+      </TabControl>
+      </Border>
+    </Grid>
+
+    <Grid Grid.Row="2" Grid.ColumnSpan="3" ColumnDefinitions="*,Auto,Auto" Margin="8,6,8,8" MinHeight="24">
+      <TextBlock x:Name="StatusText" Classes="muted" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+      <TextBlock Grid.Column="1" x:Name="RunningText" VerticalAlignment="Center" Margin="12,0" />
+      <Button Grid.Column="2" x:Name="StopAllButton" Classes="link" Content="Stop all" IsVisible="False" VerticalAlignment="Center" />
+    </Grid>
   </Grid>
+  </Panel>
 </Window>

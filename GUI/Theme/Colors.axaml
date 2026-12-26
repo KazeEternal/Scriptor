@@ -1,0 +1,151 @@
+<!--
+  Crystal glass, shared with Flix Curator and Music Curator (their Glass.axaml), plus a light variant of it.
+  MainWindow replaces PageBrush at run time, because its strength follows the window opacity setting.
+-->
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <ResourceDictionary.ThemeDictionaries>
+    <ResourceDictionary x:Key="Dark">
+      <LinearGradientBrush x:Key="DeskBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#0B1E3A" />
+        <GradientStop Offset="0.55" Color="#122B4F" />
+        <GradientStop Offset="1" Color="#1A0F3A" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="PageBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#29FFFFFF" />
+        <GradientStop Offset="0.5" Color="#14C8E1FF" />
+        <GradientStop Offset="1" Color="#0DC8E1FF" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="EdgeBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#AAFFFFFF" />
+        <GradientStop Offset="0.45" Color="#22FFFFFF" />
+        <GradientStop Offset="1" Color="#55FFFFFF" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="InkBrush" StartPoint="0%,0%" EndPoint="0%,100%">
+        <GradientStop Offset="0" Color="#3D86E6" />
+        <GradientStop Offset="1" Color="#1F5CBF" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="InkHoverBrush" StartPoint="0%,0%" EndPoint="0%,100%">
+        <GradientStop Offset="0" Color="#4A94F2" />
+        <GradientStop Offset="1" Color="#2768D0" />
+      </LinearGradientBrush>
+      <SolidColorBrush x:Key="FieldBrush" Color="#40000814" />
+      <SolidColorBrush x:Key="ButtonBrush" Color="#1CFFFFFF" />
+      <SolidColorBrush x:Key="HoverBrush" Color="#24FFFFFF" />
+      <SolidColorBrush x:Key="SelectedBrush" Color="#663A8CF0" />
+      <SolidColorBrush x:Key="LineBrush" Color="#44FFFFFF" />
+      <SolidColorBrush x:Key="TextBrush" Color="#F4FAFF" />
+      <SolidColorBrush x:Key="MutedBrush" Color="#B8CCE0" />
+      <SolidColorBrush x:Key="LinkBrush" Color="#8FD0FF" />
+      <SolidColorBrush x:Key="BlockBrush" Color="#38D6FF" />
+      <SolidColorBrush x:Key="GoodBrush" Color="#7CFFC0" />
+      <SolidColorBrush x:Key="WarnBrush" Color="#FFD27A" />
+      <SolidColorBrush x:Key="BadBrush" Color="#FF9AAE" />
+      <SolidColorBrush x:Key="BadFillBrush" Color="#66801638" />
+      <SolidColorBrush x:Key="PopupBrush" Color="#1B2D50" />
+      <SolidColorBrush x:Key="TubeBrush" Color="#22FFFFFF" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#B8CCE0" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#B8CCE0" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#B8CCE0" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#1B2D50" />
+      <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#1B2D50" />
+      <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#1B2D50" />
+      <SolidColorBrush x:Key="ToolTipBackground" Color="#1B2D50" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#44FFFFFF" />
+      <SolidColorBrush x:Key="FlyoutBorderThemeBrush" Color="#44FFFFFF" />
+      <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#44FFFFFF" />
+      <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#44FFFFFF" />
+    </ResourceDictionary>
+    <ResourceDictionary x:Key="Light">
+      <LinearGradientBrush x:Key="DeskBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#E2ECFA" />
+        <GradientStop Offset="0.55" Color="#DCE6F6" />
+        <GradientStop Offset="1" Color="#E9E2F8" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="PageBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#FFFFFF" />
+        <GradientStop Offset="1" Color="#F6F9FE" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="EdgeBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#FFFFFF" />
+        <GradientStop Offset="0.45" Color="#B9C9E2" />
+        <GradientStop Offset="1" Color="#D5E0F0" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="InkBrush" StartPoint="0%,0%" EndPoint="0%,100%">
+        <GradientStop Offset="0" Color="#2F7FE0" />
+        <GradientStop Offset="1" Color="#0B56C2" />
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="InkHoverBrush" StartPoint="0%,0%" EndPoint="0%,100%">
+        <GradientStop Offset="0" Color="#246FCC" />
+        <GradientStop Offset="1" Color="#0A4BAA" />
+      </LinearGradientBrush>
+      <SolidColorBrush x:Key="FieldBrush" Color="#F5F8FD" />
+      <SolidColorBrush x:Key="ButtonBrush" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="HoverBrush" Color="#D5E0F1" />
+      <SolidColorBrush x:Key="SelectedBrush" Color="#BFD5F7" />
+      <SolidColorBrush x:Key="LineBrush" Color="#B4C4DC" />
+      <SolidColorBrush x:Key="TextBrush" Color="#0A1A3C" />
+      <SolidColorBrush x:Key="MutedBrush" Color="#465A80" />
+      <SolidColorBrush x:Key="LinkBrush" Color="#0B56C2" />
+      <SolidColorBrush x:Key="BlockBrush" Color="#0863E4" />
+      <SolidColorBrush x:Key="GoodBrush" Color="#0F7A47" />
+      <SolidColorBrush x:Key="WarnBrush" Color="#8A5A00" />
+      <SolidColorBrush x:Key="BadBrush" Color="#B4262B" />
+      <SolidColorBrush x:Key="BadFillBrush" Color="#FBE3E3" />
+      <SolidColorBrush x:Key="PopupBrush" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="TubeBrush" Color="#C9D6EA" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#465A80" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#465A80" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#465A80" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="ToolTipBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#B4C4DC" />
+      <SolidColorBrush x:Key="FlyoutBorderThemeBrush" Color="#B4C4DC" />
+      <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#B4C4DC" />
+      <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#B4C4DC" />
+    </ResourceDictionary>
+  </ResourceDictionary.ThemeDictionaries>
+
+  <!-- Jewel tints: deep at the rim, bright at the core -->
+  <RadialGradientBrush x:Key="JewelSapphire" Center="50%,65%" GradientOrigin="50%,70%" RadiusX="65%" RadiusY="65%">
+    <GradientStop Offset="0" Color="#7FD4FF" />
+    <GradientStop Offset="0.55" Color="#2F7FE0" />
+    <GradientStop Offset="1" Color="#0B2A6B" />
+  </RadialGradientBrush>
+  <RadialGradientBrush x:Key="JewelEmerald" Center="50%,65%" GradientOrigin="50%,70%" RadiusX="65%" RadiusY="65%">
+    <GradientStop Offset="0" Color="#8CFFC8" />
+    <GradientStop Offset="0.55" Color="#1FB574" />
+    <GradientStop Offset="1" Color="#06492C" />
+  </RadialGradientBrush>
+  <RadialGradientBrush x:Key="JewelRuby" Center="50%,65%" GradientOrigin="50%,70%" RadiusX="65%" RadiusY="65%">
+    <GradientStop Offset="0" Color="#FF9AAE" />
+    <GradientStop Offset="0.55" Color="#E0284E" />
+    <GradientStop Offset="1" Color="#5A0618" />
+  </RadialGradientBrush>
+  <RadialGradientBrush x:Key="JewelAmethyst" Center="50%,65%" GradientOrigin="50%,70%" RadiusX="65%" RadiusY="65%">
+    <GradientStop Offset="0" Color="#E2B8FF" />
+    <GradientStop Offset="0.55" Color="#8A4BE0" />
+    <GradientStop Offset="1" Color="#2E0B66" />
+  </RadialGradientBrush>
+  <RadialGradientBrush x:Key="JewelTopaz" Center="50%,65%" GradientOrigin="50%,70%" RadiusX="65%" RadiusY="65%">
+    <GradientStop Offset="0" Color="#FFE6A0" />
+    <GradientStop Offset="0.55" Color="#F0A020" />
+    <GradientStop Offset="1" Color="#6A3A04" />
+  </RadialGradientBrush>
+  <LinearGradientBrush x:Key="SpecularBrush" StartPoint="50%,0%" EndPoint="50%,100%">
+    <GradientStop Offset="0" Color="#E6FFFFFF" />
+    <GradientStop Offset="0.55" Color="#40FFFFFF" />
+    <GradientStop Offset="1" Color="#00FFFFFF" />
+  </LinearGradientBrush>
+  <LinearGradientBrush x:Key="LiquidAqua" StartPoint="0%,0%" EndPoint="100%,0%">
+    <GradientStop Offset="0" Color="#2A8CFF" />
+    <GradientStop Offset="0.6" Color="#38D6FF" />
+    <GradientStop Offset="1" Color="#9BF6FF" />
+  </LinearGradientBrush>
+  <LinearGradientBrush x:Key="LiquidEmerald" StartPoint="0%,0%" EndPoint="100%,0%">
+    <GradientStop Offset="0" Color="#0FA068" />
+    <GradientStop Offset="1" Color="#7CFFC0" />
+  </LinearGradientBrush>
+</ResourceDictionary>

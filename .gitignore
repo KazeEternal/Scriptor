@@ -10,3 +10,5 @@ GUI/bin/
 CompiledScripts/bin/
 ScriptorCommon/bin/
 User_Defined_Scripts/.scriptor/
+Tests/bin/
+Tests/obj/

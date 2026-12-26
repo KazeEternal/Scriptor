@@ -56,6 +56,12 @@ namespace Scripts
                 }
             };
 
+            runtime.RunSource = "CLI";
+            foreach (var pair in options.Variables)
+            {
+                runtime.Variables.Overrides[pair.Key] = pair.Value;
+            }
+
             runtime.StartWatching();
             runtime.ReloadScripts();
 
@@ -81,12 +87,14 @@ namespace Scripts
                     Logger.WriteLine(Logger.LogLevel.Event, message);
                 }
 
+                var solution = ScriptProjectGenerator.EnsureVisualStudioProject(scriptsRoot, snapshot.PackageDependencies, commonAssemblyPath, scriptorExecutable: null);
+                Console.WriteLine("To write scripts in Visual Studio, open {0}", solution);
                 return result.Succeeded ? 0 : 1;
             }
 
             if (mcpInput != null && mcpOutput != null)
             {
-                var server = new McpServer(runtime, options.PlaylistFile, mcpInput, mcpOutput);
+                var server = new McpServer(runtime, options.PlaylistFile, mcpInput, mcpOutput, options.McpWait);
                 return await server.RunAsync(CancellationToken.None).ConfigureAwait(false);
             }
 
@@ -164,12 +172,12 @@ namespace Scripts
                 foreach (var parameter in selectedRoutine.Parameters)
                 {
                     var displayName = parameter.DisplayName ?? parameter.Name;
-                    var defaultText = parameter.DefaultValue?.ToString();
+                    var defaultText = parameter.DefaultValue == null ? null : parameter.GetDefaultText();
                     var prompt = defaultText == null
                         ? $"->{displayName}: "
-                        : $"->{displayName} ({defaultText}): ";
+                        : $"->{displayName} ({(parameter.IsSecret() ? "hidden" : defaultText)}): ";
 
-                    if (!TryReadParameterValue(parameter.ParameterType, prompt, defaultText, out var value))
+                    if (!TryReadParameterValue(parameter.ParameterType, prompt, defaultText, runtime.Variables.GetValues(), out var value))
                     {
                         Console.WriteLine("Invalid value for {0}", parameter.ParameterType.Name);
                         arguments.Clear();
@@ -217,16 +225,21 @@ namespace Scripts
                 return false;
             }
 
-            var routinesById = snapshot.Collections
-                .SelectMany(c => c.Routines)
-                .ToDictionary(GetRoutineKey, StringComparer.OrdinalIgnoreCase);
+            // Ctrl+C asks the routine to stop. Pressing it again ends the program.
+            using var cancellation = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = !cancellation.IsCancellationRequested;
+                cancellation.Cancel();
+            };
 
+            var routinesById = snapshot.RoutinesById();
             if (!string.IsNullOrWhiteSpace(options.RunPlaylist))
             {
-                return await RunPlaylistAsync(runtime, options, routinesById).ConfigureAwait(false);
+                return await RunPlaylistAsync(runtime, options, routinesById, cancellation.Token).ConfigureAwait(false);
             }
 
-            return await RunRoutineAsync(runtime, options, routinesById.Values.ToList()).ConfigureAwait(false);
+            return await RunRoutineAsync(runtime, options, routinesById.Values.ToList(), cancellation.Token).ConfigureAwait(false);
         }
 
         private static void ListRoutines(ScriptRuntimeSnapshot? snapshot)
@@ -248,7 +261,7 @@ namespace Scripts
                 foreach (var routine in collection.Routines)
                 {
                     Console.WriteLine($"  - {routine.Name}");
-                    Console.WriteLine($"      Id: {GetRoutineKey(routine)}");
+                    Console.WriteLine($"      Id: {routine.Id}");
                     if (!string.IsNullOrWhiteSpace(routine.Description))
                     {
                         Console.WriteLine($"      Description: {routine.Description}");
@@ -271,7 +284,7 @@ namespace Scripts
                 return;
             }
 
-            var playlists = LoadPlaylists(playlistPath);
+            var playlists = PlaylistStore.Load(playlistPath);
             if (playlists.Count == 0)
             {
                 Logger.WriteLine(Logger.LogLevel.Warning, "No playlists found in {0}", playlistPath);
@@ -288,7 +301,8 @@ namespace Scripts
         private static async Task<bool> RunPlaylistAsync(
             ScriptRuntimeService runtime,
             CliOptions options,
-            IReadOnlyDictionary<string, ScriptRoutineDescriptor> routinesById)
+            IReadOnlyDictionary<string, ScriptRoutineDescriptor> routinesById,
+            CancellationToken cancellationToken)
         {
             var playlistPath = string.IsNullOrWhiteSpace(options.PlaylistFile)
                 ? Path.Combine(runtime.ScriptsRoot, ".scriptor", "playlists.json")
@@ -300,7 +314,7 @@ namespace Scripts
                 return false;
             }
 
-            var playlists = LoadPlaylists(playlistPath);
+            var playlists = PlaylistStore.Load(playlistPath);
             var playlist = playlists.FirstOrDefault(p => string.Equals(p.Name, options.RunPlaylist, StringComparison.OrdinalIgnoreCase));
             if (playlist == null)
             {
@@ -309,75 +323,26 @@ namespace Scripts
             }
 
             Logger.WriteLine(Logger.LogLevel.Event, "Running playlist: {0}", playlist.Name);
-            var success = true;
-            foreach (var item in playlist.Items)
-            {
-                if (item.Type == PlaylistItemType.ParallelGroup)
-                {
-                    var tasks = item.Children
-                        .Where(c => c.Type == PlaylistItemType.Routine)
-                        .Select(child => ExecutePlaylistRoutineItemAsync(runtime, child, routinesById));
-
-                    var results = await Task.WhenAll(tasks).ConfigureAwait(false);
-                    success &= results.All(r => r);
-                }
-                else
-                {
-                    var itemSuccess = await ExecutePlaylistRoutineItemAsync(runtime, item, routinesById).ConfigureAwait(false);
-                    success &= itemSuccess;
-                }
-            }
-
-            return success;
-        }
-
-        private static async Task<bool> ExecutePlaylistRoutineItemAsync(
-            ScriptRuntimeService runtime,
-            PlaylistItemDefinition item,
-            IReadOnlyDictionary<string, ScriptRoutineDescriptor> routinesById)
-        {
-            if (string.IsNullOrWhiteSpace(item.RoutineId) || !routinesById.TryGetValue(item.RoutineId, out var routine))
-            {
-                Logger.WriteLine(Logger.LogLevel.Error, "Playlist item '{0}' routine not found ({1}).", item.DisplayName, item.RoutineId ?? "<null>");
-                return false;
-            }
-
-            var arguments = new List<object?>();
-            foreach (var parameter in routine.Parameters)
-            {
-                var displayName = parameter.DisplayName ?? parameter.Name;
-                var raw = item.ParameterValues.TryGetValue(displayName, out var value)
-                    ? value
-                    : parameter.DefaultValue?.ToString() ?? string.Empty;
-
-                if (!TryConvert(parameter.ParameterType, raw, out var converted))
-                {
-                    Logger.WriteLine(Logger.LogLevel.Error, "Invalid playlist parameter '{0}' value '{1}'", displayName, raw);
-                    return false;
-                }
-
-                arguments.Add(converted);
-            }
-
-            var result = await runtime.ExecuteRoutineAsync(routine, arguments).ConfigureAwait(false);
-            if (!result.IsSuccess)
-            {
-                Logger.WriteLine(Logger.LogLevel.Error, "Routine failed: {0}", routine.Name);
-                if (result.Exception != null)
-                {
-                    Logger.WriteLine(Logger.LogLevel.Error, "{0}", result.Exception);
-                }
-                return false;
-            }
-
-            Logger.WriteLine(Logger.LogLevel.Event, "Routine succeeded: {0}", routine.Name);
-            return true;
+            var result = await PlaylistRunner.RunAsync(
+                playlist,
+                routinesById,
+                (item, routine, arguments, token) => runtime.ExecuteRoutineAsync(routine, arguments, null, token, playlist.Name),
+                item => Logger.WriteLine(
+                    item.Status == RunStatus.Failed ? Logger.LogLevel.Error : Logger.LogLevel.Event,
+                    "{0}: {1}{2}",
+                    item.Item.DisplayName,
+                    item.Status,
+                    item.Error == null ? string.Empty : ". " + item.Error),
+                cancellationToken,
+                runtime.Variables).ConfigureAwait(false);
+            return result.Status == RunStatus.Succeeded;
         }
 
         private static async Task<bool> RunRoutineAsync(
             ScriptRuntimeService runtime,
             CliOptions options,
-            IReadOnlyList<ScriptRoutineDescriptor> allRoutines)
+            IReadOnlyList<ScriptRoutineDescriptor> allRoutines,
+            CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(options.RunRoutine))
             {
@@ -392,43 +357,55 @@ namespace Scripts
                 return false;
             }
 
+            // The file first, so that --set can override single values from it.
             var parameterValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in options.Parameters)
-            {
-                parameterValues[pair.Key] = pair.Value;
-            }
-
             if (!string.IsNullOrWhiteSpace(options.ParametersFile))
             {
+                if (!File.Exists(options.ParametersFile))
+                {
+                    Logger.WriteLine(Logger.LogLevel.Error, "Parameter file not found: {0}", Path.GetFullPath(options.ParametersFile));
+                    return false;
+                }
+
                 foreach (var pair in LoadParameterFile(options.ParametersFile))
                 {
                     parameterValues[pair.Key] = pair.Value;
                 }
             }
 
-            var arguments = new List<object?>();
-            foreach (var parameter in routine.Parameters)
+            foreach (var pair in options.Parameters)
             {
-                var displayName = parameter.DisplayName ?? parameter.Name;
-                var raw = parameterValues.TryGetValue(displayName, out var value)
-                    ? value
-                    : parameterValues.TryGetValue(parameter.Name, out var byName)
-                        ? byName
-                        : parameter.DefaultValue?.ToString() ?? string.Empty;
-
-                if (!TryConvert(parameter.ParameterType, raw, out var converted))
-                {
-                    Logger.WriteLine(Logger.LogLevel.Error, "Invalid value for parameter '{0}' ({1}).", displayName, parameter.ParameterType.Name);
-                    return false;
-                }
-
-                arguments.Add(converted);
+                parameterValues[pair.Key] = pair.Value;
             }
 
-            var result = await runtime.ExecuteRoutineAsync(routine, arguments).ConfigureAwait(false);
+            var unknown = parameterValues.Keys
+                .Where(key => !routine.Parameters.Any(parameter =>
+                    key.Equals(parameter.Name, StringComparison.OrdinalIgnoreCase) || key.Equals(parameter.GetDisplayName(), StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (unknown.Count > 0)
+            {
+                Logger.WriteLine(Logger.LogLevel.Error, "'{0}' has no parameter named: {1}", routine.Name, string.Join(", ", unknown));
+                return false;
+            }
+
+            if (!routine.TryBindArguments(
+                    parameter => parameterValues.TryGetValue(parameter.GetDisplayName(), out var value) || parameterValues.TryGetValue(parameter.Name, out value) ? value : null,
+                    out var arguments,
+                    out var errors,
+                    runtime.Variables.GetValues()))
+            {
+                foreach (var error in errors)
+                {
+                    Logger.WriteLine(Logger.LogLevel.Error, "{0}", error);
+                }
+
+                return false;
+            }
+
+            var result = await runtime.ExecuteRoutineAsync(routine, arguments, null, cancellationToken).ConfigureAwait(false);
             if (!result.IsSuccess)
             {
-                Logger.WriteLine(Logger.LogLevel.Error, "Routine failed: {0}", routine.Name);
+                Logger.WriteLine(Logger.LogLevel.Error, "Routine {0}: {1}", result.IsCanceled ? "stopped" : "failed", routine.Name);
                 if (result.Exception != null)
                 {
                     Logger.WriteLine(Logger.LogLevel.Error, "{0}", result.Exception);
@@ -442,7 +419,7 @@ namespace Scripts
 
         private static ScriptRoutineDescriptor? ResolveRoutine(IReadOnlyList<ScriptRoutineDescriptor> allRoutines, string runRoutine)
         {
-            var byId = allRoutines.FirstOrDefault(r => string.Equals(GetRoutineKey(r), runRoutine, StringComparison.OrdinalIgnoreCase));
+            var byId = allRoutines.FirstOrDefault(r => string.Equals(r.Id, runRoutine, StringComparison.OrdinalIgnoreCase));
             if (byId != null)
             {
                 return byId;
@@ -459,33 +436,9 @@ namespace Scripts
 
         private static Dictionary<string, string> LoadParameterFile(string filePath)
         {
-            var fullPath = Path.GetFullPath(filePath);
-            if (!File.Exists(fullPath))
-            {
-                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            }
-
-            var json = File.ReadAllText(fullPath);
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(json)
-                ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        }
-
-        internal static List<PlaylistDefinition> LoadPlaylists(string filePath)
-        {
-            try
-            {
-                var json = File.ReadAllText(filePath);
-                return JsonSerializer.Deserialize<List<PlaylistDefinition>>(json) ?? new List<PlaylistDefinition>();
-            }
-            catch
-            {
-                return new List<PlaylistDefinition>();
-            }
-        }
-
-        internal static string GetRoutineKey(ScriptRoutineDescriptor routine)
-        {
-            return (routine.Method.DeclaringType?.FullName ?? "<unknown>") + "." + routine.Method.Name;
+            // JsonElement rather than string, so that numbers and true/false don't need quotes.
+            var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(filePath)) ?? new();
+            return values.ToDictionary(pair => pair.Key, pair => pair.Value.ToString(), StringComparer.OrdinalIgnoreCase);
         }
 
         private static string ResolveScriptsRoot(CliOptions options)
@@ -565,6 +518,23 @@ namespace Scripts
                     continue;
                 }
 
+                if (arg.Equals("--var", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(next))
+                {
+                    var separatorIndex = next.IndexOf('=');
+                    if (separatorIndex > 0 && separatorIndex < next.Length - 1)
+                    {
+                        var key = next[..separatorIndex].Trim();
+                        var value = next[(separatorIndex + 1)..].Trim();
+                        if (!string.IsNullOrWhiteSpace(key))
+                        {
+                            options.Variables[key] = value;
+                        }
+                    }
+
+                    i++;
+                    continue;
+                }
+
                 if (arg.Equals("--list-routines", StringComparison.OrdinalIgnoreCase))
                 {
                     options.ListRoutines = true;
@@ -574,6 +544,13 @@ namespace Scripts
                 if (arg.Equals("--list-playlists", StringComparison.OrdinalIgnoreCase))
                 {
                     options.ListPlaylists = true;
+                    continue;
+                }
+
+                if (arg.Equals("--mcp-wait", StringComparison.OrdinalIgnoreCase) && int.TryParse(next, out var seconds) && seconds > 0)
+                {
+                    options.McpWait = TimeSpan.FromSeconds(seconds);
+                    i++;
                     continue;
                 }
 
@@ -615,7 +592,8 @@ namespace Scripts
             Console.WriteLine("Run routine:");
             Console.WriteLine("  --run-routine <name-or-id>       Run one routine by display name or routine id.");
             Console.WriteLine("  --params-file <path>             JSON object of parameter values.");
-            Console.WriteLine("  --set <key=value>                Set/override single parameter (repeatable).");
+            Console.WriteLine("  --set <key=value>                Set one parameter (repeatable). Overrides --params-file.");
+            Console.WriteLine("  --var <name=value>               Set a variable for this run (repeatable). Also works for playlists.");
             Console.WriteLine();
             Console.WriteLine("Run playlist:");
             Console.WriteLine("  --run-playlist <playlist-name>   Run one playlist by name.");
@@ -625,6 +603,7 @@ namespace Scripts
             Console.WriteLine("  --mcp                            Run as a Model Context Protocol server over stdio.");
             Console.WriteLine("                                   Each routine becomes a tool; playlists and reload are tools too.");
             Console.WriteLine("                                   Combine with --scripts-root and --playlist-file as needed.");
+            Console.WriteLine("  --mcp-wait <seconds>             How long a tool call waits before it carries on in the background (50).");
             Console.WriteLine();
             Console.WriteLine("Examples:");
             Console.WriteLine("  dotnet run --project Scripts -- --list-routines");
@@ -637,20 +616,20 @@ namespace Scripts
         private static void Logger_Error(string format, params object[] args)
         {
             Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine(format, args);
+            Console.WriteLine(args.Length == 0 ? format : string.Format(format, args));
             Console.ResetColor();
         }
 
         private static void Logger_Warning(string format, params object[] args)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine(format, args);
+            Console.WriteLine(args.Length == 0 ? format : string.Format(format, args));
             Console.ResetColor();
         }
 
         private static void Logger_Event(string format, params object[] args)
         {
-            Console.WriteLine(format, args);
+            Console.WriteLine(args.Length == 0 ? format : string.Format(format, args));
         }
 
         private static bool TryReadSelection(int maxValue, out int index)
@@ -666,7 +645,7 @@ namespace Scripts
             return false;
         }
 
-        private static bool TryReadParameterValue(Type parameterType, string prompt, string? defaultValue, out object? value)
+        private static bool TryReadParameterValue(Type parameterType, string prompt, string? defaultValue, ScriptVariables variables, out object? value)
         {
             Console.Write(prompt);
             var input = Console.ReadLine();
@@ -675,76 +654,7 @@ namespace Scripts
                 input = defaultValue;
             }
 
-            return TryConvert(parameterType, input, out value);
-        }
-
-        internal static bool TryConvert(Type type, string? value, out object? output)
-        {
-            var targetType = Nullable.GetUnderlyingType(type) ?? type;
-            var raw = value ?? string.Empty;
-
-            if (targetType == typeof(string))
-            {
-                output = raw;
-                return true;
-            }
-
-            if (targetType == typeof(int) && int.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var i))
-            {
-                output = i;
-                return true;
-            }
-
-            if (targetType == typeof(bool) && bool.TryParse(raw, out var b))
-            {
-                output = b;
-                return true;
-            }
-
-            if (targetType == typeof(double) && double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var d))
-            {
-                output = d;
-                return true;
-            }
-
-            if (targetType == typeof(float) && float.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var f))
-            {
-                output = f;
-                return true;
-            }
-
-            if (targetType == typeof(decimal) && decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var dec))
-            {
-                output = dec;
-                return true;
-            }
-
-            if (targetType == typeof(long) && long.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var l))
-            {
-                output = l;
-                return true;
-            }
-
-            if (targetType == typeof(FileInfo))
-            {
-                output = string.IsNullOrWhiteSpace(raw) ? null : new FileInfo(raw);
-                return true;
-            }
-
-            if (targetType == typeof(DirectoryInfo))
-            {
-                output = string.IsNullOrWhiteSpace(raw) ? null : new DirectoryInfo(raw);
-                return true;
-            }
-
-            if (targetType.IsEnum && Enum.TryParse(targetType, raw, true, out var e))
-            {
-                output = e;
-                return true;
-            }
-
-            output = null;
-            return false;
+            return ParameterValues.TryConvert(parameterType, variables.Expand(input), out value);
         }
 
         private sealed class CliOptions
@@ -754,34 +664,13 @@ namespace Scripts
             public string? PlaylistFile { get; set; }
             public string? RunRoutine { get; set; }
             public string? ParametersFile { get; set; }
+            public Dictionary<string, string> Variables { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, string> Parameters { get; } = new(StringComparer.OrdinalIgnoreCase);
             public bool ListRoutines { get; set; }
             public bool ListPlaylists { get; set; }
             public bool Mcp { get; set; }
+            public TimeSpan? McpWait { get; set; }
             public bool ShowHelp { get; set; }
-        }
-
-        internal enum PlaylistItemType
-        {
-            Routine,
-            ParallelGroup,
-        }
-
-        internal sealed class PlaylistItemDefinition
-        {
-            public string Id { get; set; } = Guid.NewGuid().ToString("N");
-            public string DisplayName { get; set; } = string.Empty;
-            public PlaylistItemType Type { get; set; } = PlaylistItemType.Routine;
-            public string? RoutineId { get; set; }
-            public Dictionary<string, string> ParameterValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-            public List<PlaylistItemDefinition> Children { get; set; } = new();
-        }
-
-        internal sealed class PlaylistDefinition
-        {
-            public string Name { get; set; } = string.Empty;
-            public DateTimeOffset? LastEditedAt { get; set; }
-            public List<PlaylistItemDefinition> Items { get; set; } = new();
         }
     }
 }

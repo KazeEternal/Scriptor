@@ -1,28 +1,93 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="GUI.SettingsWindow"
-        Width="760"
-        Height="220"
+        Width="720"
+        Height="600"
         MinWidth="560"
-        MinHeight="200"
-        Background="#1E1E1E"
-        Foreground="#D4D4D4"
-        Title="Scriptor Settings"
-        WindowStartupLocation="CenterOwner"
-        CanResize="False">
-  <Grid RowDefinitions="Auto,*,Auto" Margin="14">
-    <TextBlock Grid.Row="0" Text="Settings" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12" />
-
-    <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
-      <TextBlock Grid.Row="0" Grid.Column="0" Text="Scripts Folder" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0" />
-      <TextBox Grid.Row="0" Grid.Column="1" x:Name="ScriptsPathTextBox" Watermark="D:\\Path\\To\\Scripts" />
-      <Button Grid.Row="0" Grid.Column="2" x:Name="BrowseScriptsPathButton" Content="Browse" MinWidth="88" Margin="10,0,0,0" />
-      <TextBlock Grid.Row="1" Grid.Column="1" x:Name="ValidationText" Foreground="#F44747" IsVisible="False" TextWrapping="Wrap" Margin="0,6,0,0" />
-    </Grid>
-
-    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,12,0,0">
-      <Button x:Name="CancelButton" Content="Cancel" MinWidth="88" />
-      <Button x:Name="SaveButton" Content="Save" MinWidth="88" />
+        MinHeight="420"
+        Title="Scriptor settings"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+  <Grid RowDefinitions="*,Auto" Margin="20,12,20,16">
+    <TabControl x:Name="Tabs">
+      <TabItem Header="General">
+        <StackPanel Spacing="18" Margin="0,8,0,0">
+          <StackPanel Spacing="6">
+            <TextBlock Text="Scripts folder" FontWeight="Medium" />
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBox x:Name="ScriptsPathTextBox" AutomationProperties.Name="Scripts folder" />
+              <Button Grid.Column="1" x:Name="BrowseScriptsPathButton" Content="Browse" Margin="8,0,0,0" />
+            </Grid>
+            <TextBlock x:Name="ValidationText" Classes="error" IsVisible="False" TextWrapping="Wrap" />
+            <TextBlock Classes="muted" TextWrapping="Wrap" Text="The command line uses this folder too, unless it is given another one." />
+          </StackPanel>
+          <StackPanel Spacing="6">
+            <TextBlock Text="Appearance" FontWeight="Medium" />
+            <ComboBox x:Name="ThemeBox" Width="240" HorizontalAlignment="Left" AutomationProperties.Name="Appearance">
+              <ComboBoxItem Content="Crystal glass" Tag="Dark" />
+              <ComboBoxItem Content="Light" Tag="Light" />
+              <ComboBoxItem Content="Same as Windows" Tag="System" />
+            </ComboBox>
+          </StackPanel>
+          <StackPanel Spacing="2">
+            <TextBlock Text="Window opacity" FontWeight="Medium" />
+            <Grid ColumnDefinitions="300,Auto">
+              <Slider x:Name="OpacitySlider" Minimum="20" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True" AutomationProperties.Name="Window opacity" />
+              <TextBlock Grid.Column="1" Text="{Binding #OpacitySlider.Value, StringFormat={}{0:0}%}" VerticalAlignment="Center" Margin="12,0,0,0" />
+            </Grid>
+            <TextBlock Classes="muted" TextWrapping="Wrap" Text="For crystal glass. At 100% nothing behind the window shows." />
+          </StackPanel>
+          <CheckBox x:Name="ChimeBox" Content="Play a sound when a run finishes" />
+          <StackPanel Spacing="4">
+            <CheckBox x:Name="DebugBox" Content="Compile scripts for debugging" />
+            <TextBlock Classes="muted" TextWrapping="Wrap" Margin="28,0,0,0" Text="Breakpoints then stop on the right line and show every value. Turn it off if a script does heavy calculations." />
+          </StackPanel>
+        </StackPanel>
+      </TabItem>
+      <TabItem Header="Variables">
+        <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="0,8,0,0">
+          <TextBlock x:Name="VariablesText" Classes="muted" TextWrapping="Wrap" LineHeight="20" />
+          <Grid x:Name="VariablesHeader" Grid.Row="1" ColumnDefinitions="180,*,90,70" Margin="0,14,14,4">
+            <TextBlock Text="Name" FontWeight="Medium" />
+            <TextBlock Grid.Column="1" Text="Value" FontWeight="Medium" Margin="8,0,0,0" />
+          </Grid>
+          <ScrollViewer Grid.Row="2">
+            <StackPanel Spacing="10" Margin="0,0,14,8">
+              <StackPanel x:Name="VariableRows" Spacing="6" />
+              <Button x:Name="AddVariableButton" Content="Add variable" />
+            </StackPanel>
+          </ScrollViewer>
+          <TextBlock Grid.Row="3" x:Name="VariableError" Classes="error" IsVisible="False" TextWrapping="Wrap" Margin="0,8,0,0" />
+        </Grid>
+      </TabItem>
+      <TabItem Header="AI access">
+        <ScrollViewer>
+          <StackPanel Spacing="18" Margin="0,8,14,8">
+            <StackPanel Spacing="6">
+              <TextBlock Text="Connect an assistant" FontWeight="Medium" />
+              <TextBlock Classes="muted" TextWrapping="Wrap" x:Name="ConnectText" />
+              <TextBox x:Name="ConfigBox" IsReadOnly="True" AcceptsReturn="True" Classes="multiline" FontFamily="{StaticResource LogFont}" FontSize="12" AutomationProperties.Name="Configuration" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="CopyConfigButton" Content="Copy configuration" />
+                <Button x:Name="CopyCommandButton" Content="Copy Claude Code command" />
+              </StackPanel>
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <CheckBox x:Name="EditingBox" Content="Let assistants read and edit script files" />
+              <TextBlock Classes="muted" TextWrapping="Wrap" Margin="28,0,0,0" Text="They could then write and run any code as you. Replaced files are kept in .scriptor/backups." />
+            </StackPanel>
+            <StackPanel Spacing="6">
+              <TextBlock Text="Collections assistants can use" FontWeight="Medium" />
+              <TextBlock Classes="muted" TextWrapping="Wrap" Text="Fewer tools help an assistant pick the right one. To hide a single routine, right-click it in the sidebar." />
+              <StackPanel x:Name="CollectionBoxes" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,12,0,0">
+      <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" />
+      <Button x:Name="SaveButton" Classes="primary" Content="Save" IsDefault="True" />
     </StackPanel>
   </Grid>
 </Window>

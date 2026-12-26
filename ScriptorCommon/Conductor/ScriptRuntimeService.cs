@@ -7,7 +7,9 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,14 +17,31 @@ using System.Xml;
 using System.Xml.XPath;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Text;
 using Scripts.Scriptor;
 using Scripts.Scriptor.Attributor;
+using Scripts.Scriptor.Historator;
 
 namespace Scripts.Scriptor.Conductor
 {
     public sealed class ScriptRuntimeService : IDisposable
     {
         private static readonly TimeSpan ReloadDebounce = TimeSpan.FromMilliseconds(500);
+
+        /// <summary>The same usings the generated Visual Studio project adds, so a script that compiles there compiles here.</summary>
+        private static readonly SyntaxTree ImplicitUsings = CSharpSyntaxTree.ParseText(
+            """
+            global using System;
+            global using System.Collections.Generic;
+            global using System.IO;
+            global using System.Linq;
+            global using System.Net.Http;
+            global using System.Threading;
+            global using System.Threading.Tasks;
+            """,
+            new CSharpParseOptions(LanguageVersion.Preview),
+            encoding: Encoding.UTF8);
 
         private readonly object _gate = new();
         private readonly Timer _debounceTimer;
@@ -35,7 +54,8 @@ namespace Scripts.Scriptor.Conductor
         private bool _disposed;
         private string? _lastPackageDependencySignature;
 
-        public ScriptRuntimeService(string scriptsRoot)
+        /// <param name="variables">Where {Name} values come from. Leave it out for the ones in Settings.</param>
+        public ScriptRuntimeService(string scriptsRoot, VariableStore? variables = null)
         {
             if (string.IsNullOrWhiteSpace(scriptsRoot))
             {
@@ -44,6 +64,8 @@ namespace Scripts.Scriptor.Conductor
 
             ScriptsRoot = scriptsRoot;
             ScriptsAssemblyPath = Path.Combine(ScriptsRoot, ".scriptor", "CompiledScripts");
+            History = new RunHistory(ScriptsRoot);
+            Variables = variables ?? new VariableStore();
             _debounceTimer = new Timer(_ => ReloadScripts(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
             BuildMetadataReferences();
@@ -55,10 +77,28 @@ namespace Scripts.Scriptor.Conductor
 
         public ScriptRuntimeSnapshot? CurrentSnapshot { get; private set; }
 
+        /// <summary>Errors and warnings from the latest compile, including files that were left out.</summary>
+        public IReadOnlyList<ScriptCompilationDiagnostic> LastDiagnostics { get; private set; } = Array.Empty<ScriptCompilationDiagnostic>();
+
+        public RunHistory History { get; }
+
+        public VariableStore Variables { get; }
+
+        /// <summary>
+        /// Compiles without optimizing, so breakpoints stop on the right line and variables can be inspected. Applies from
+        /// the next reload. Line numbers in errors work either way.
+        /// </summary>
+        public bool CompileForDebugging { get; set; }
+
+        /// <summary>Recorded in the history as what started a run.</summary>
+        public string RunSource { get; set; } = "App";
+
+        /// <summary>Raised after a compile that produced routines. Some files may still have been left out: see <see cref="LastDiagnostics"/>.</summary>
         public event EventHandler<ScriptRuntimeSnapshot>? ScriptsReloaded;
 
         public event EventHandler<IReadOnlyList<ScriptCompilationDiagnostic>>? CompilationFailed;
 
+        /// <summary>Recompiles when a script changes. Call <see cref="ReloadScripts"/> for the first load.</summary>
         public void StartWatching()
         {
             ThrowIfDisposed();
@@ -84,8 +124,6 @@ namespace Scripts.Scriptor.Conductor
             _watcher.Renamed += OnScriptsChanged;
 
             _watcher.EnableRaisingEvents = true;
-
-            ScheduleReload();
         }
 
         public void StopWatching()
@@ -116,6 +154,7 @@ namespace Scripts.Scriptor.Conductor
             {
                 BuildMetadataReferences();
                 compilationResult = CompileScripts();
+                LastDiagnostics = compilationResult.Diagnostics;
                 if (!compilationResult.Succeeded)
                 {
                     CompilationFailed?.Invoke(this, compilationResult.Diagnostics);
@@ -149,14 +188,17 @@ namespace Scripts.Scriptor.Conductor
             TriggerUnloadCleanup();
             DeleteOldAssembly(oldAssemblyPath);
             DeleteOldAssembly(compilationResult.AssemblyPath);
+            DeleteOldAssembly(GetSymbolPath(compilationResult.AssemblyPath));
             return compilationResult;
         }
 
+        /// <param name="playlist">Name of the playlist this run is part of, for the history.</param>
         public async Task<ScriptExecutionResult> ExecuteRoutineAsync(
             ScriptRoutineDescriptor routine,
             IReadOnlyList<object?> arguments,
             string? executionScopeId = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? playlist = null)
         {
             ThrowIfDisposed();
 
@@ -165,7 +207,111 @@ namespace Scripts.Scriptor.Conductor
                 throw new ArgumentNullException(nameof(routine));
             }
 
-            return await Task.Run(() => ExecuteRoutineCore(routine, arguments, executionScopeId), cancellationToken).ConfigureAwait(false);
+            var scopeId = string.IsNullOrWhiteSpace(executionScopeId) ? Guid.NewGuid().ToString("N") : executionScopeId;
+            using var output = new RunOutput(scopeId);
+            var result = await Task.Run(() => ExecuteRoutineCoreAsync(routine, arguments, scopeId, Variables.GetValues(), cancellationToken), CancellationToken.None).ConfigureAwait(false);
+
+            History.Add(
+                new RunRecord
+                {
+                    Id = scopeId,
+                    RoutineId = routine.Id,
+                    RoutineName = routine.Name,
+                    Source = RunSource,
+                    Playlist = playlist,
+                    StartedAt = result.StartedAt,
+                    DurationSeconds = Math.Round(result.Duration.TotalSeconds, 3),
+                    Status = result.Status,
+                    Error = result.ErrorMessage == null ? null : Logger.Hide(result.ErrorMessage),
+                    Parameters = DescribeArguments(routine, arguments),
+                },
+                result.Exception == null || result.IsCanceled
+                    ? output.GetText()
+                    : output.GetText() + "\n--- Exception ---\n" + Logger.Hide(result.Exception.ToString()),
+                result.Exception == null || result.IsCanceled
+                    ? output.GetDetails()
+                    : output.GetDetails().Append(new RunLine(DateTimeOffset.Now, Logger.LogLevel.Error, Logger.Hide(result.Exception.ToString()))).ToList());
+            return result;
+        }
+
+        private static Dictionary<string, string> DescribeArguments(ScriptRoutineDescriptor routine, IReadOnlyList<object?> arguments)
+        {
+            var values = new Dictionary<string, string>();
+            for (var i = 0; i < Math.Min(routine.Parameters.Count, arguments.Count); i++)
+            {
+                var parameter = routine.Parameters[i];
+                var text = ParameterValues.Format(arguments[i]);
+                values[parameter.GetDisplayName()] = parameter.IsSecret() && text.Length > 0 ? RunHistory.Redacted : Logger.Hide(text);
+            }
+
+            return values;
+        }
+
+        /// <summary>Compiles the scripts with one file's contents replaced, without loading or saving anything.</summary>
+        public IReadOnlyList<ScriptCompilationDiagnostic> CheckScript(string path, string content)
+        {
+            ThrowIfDisposed();
+            lock (_gate)
+            {
+                BuildMetadataReferences();
+                var fullPath = Path.GetFullPath(path);
+                var parseOptions = new CSharpParseOptions(LanguageVersion.Preview);
+                var trees = EnumerateScriptFiles()
+                    .Where(file => !string.Equals(Path.GetFullPath(file), fullPath, StringComparison.OrdinalIgnoreCase))
+                    .Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
+                    .Append(CSharpSyntaxTree.ParseText(content, parseOptions, fullPath));
+                return CreateCompilation(trees).GetDiagnostics()
+                    .Where(diagnostic => diagnostic.Severity >= DiagnosticSeverity.Warning)
+                    .Select(ToDiagnostic)
+                    .Where(diagnostic => string.Equals(diagnostic.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+        }
+
+        /// <summary>
+        /// The errors that would appear if this file had other contents, or were gone when <paramref name="content"/> is null.
+        /// Errors that are there already don't count.
+        /// </summary>
+        internal IReadOnlyList<ScriptCompilationDiagnostic> FindNewErrors(string path, string? content)
+        {
+            lock (_gate)
+            {
+                BuildMetadataReferences();
+                var parseOptions = new CSharpParseOptions(LanguageVersion.Preview);
+                var before = EnumerateScriptFiles().Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file)).ToList();
+                var after = before.Where(tree => tree.FilePath != path).ToList();
+                if (content != null)
+                {
+                    after.Add(CSharpSyntaxTree.ParseText(content, parseOptions, path));
+                }
+
+                var known = GetErrors(before).Select(error => (error.FilePath, error.Id, error.Message)).ToHashSet();
+                return GetErrors(after).Where(error => !known.Contains((error.FilePath, error.Id, error.Message))).ToList();
+            }
+
+            IEnumerable<ScriptCompilationDiagnostic> GetErrors(IEnumerable<SyntaxTree> trees) => CreateCompilation(trees).GetDiagnostics()
+                .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
+                .Select(ToDiagnostic);
+        }
+
+        /// <summary>The script files under the root, leaving out build output and Scriptor's own folder.</summary>
+        public IEnumerable<string> EnumerateScriptFiles()
+        {
+            if (!Directory.Exists(ScriptsRoot))
+            {
+                return Array.Empty<string>();
+            }
+
+            return Directory.EnumerateFiles(ScriptsRoot, "*.cs", SearchOption.AllDirectories).Where(IsScriptFile);
+        }
+
+        private bool IsScriptFile(string path)
+        {
+            var folders = Path.GetRelativePath(ScriptsRoot, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[..^1];
+            return !folders.Any(folder =>
+                folder.Equals(".scriptor", StringComparison.OrdinalIgnoreCase)
+                || folder.Equals("bin", StringComparison.OrdinalIgnoreCase)
+                || folder.Equals("obj", StringComparison.OrdinalIgnoreCase));
         }
 
         public void Dispose()
@@ -184,7 +330,10 @@ namespace Scripts.Scriptor.Conductor
 
         private void OnScriptsChanged(object sender, FileSystemEventArgs e)
         {
-            ScheduleReload();
+            if (IsScriptFile(e.FullPath))
+            {
+                ScheduleReload();
+            }
         }
 
         private void ScheduleReload()
@@ -192,23 +341,34 @@ namespace Scripts.Scriptor.Conductor
             _debounceTimer.Change(ReloadDebounce, Timeout.InfiniteTimeSpan);
         }
 
-        private ScriptExecutionResult ExecuteRoutineCore(
+        private static async Task<ScriptExecutionResult> ExecuteRoutineCoreAsync(
             ScriptRoutineDescriptor routine,
             IReadOnlyList<object?> arguments,
-            string? executionScopeId)
+            string scopeId,
+            ScriptVariables variables,
+            CancellationToken cancellationToken)
         {
             var stopwatch = Stopwatch.StartNew();
             var start = DateTimeOffset.Now;
-            var scopeId = string.IsNullOrWhiteSpace(executionScopeId) ? Guid.NewGuid().ToString("N") : executionScopeId;
-            var context = new IScriptContext
+            var context = new IScriptContext(cancellationToken)
             {
                 Name = routine.Name,
-                IsSuccess = true
+                IsSuccess = true,
+                Variables = variables,
             };
 
             try
             {
                 using var scope = Logger.BeginScope(scopeId);
+                cancellationToken.ThrowIfCancellationRequested();
+                using var stopNotice = cancellationToken.Register(() =>
+                {
+                    using var noticeScope = Logger.BeginScope(scopeId);
+                    Logger.Write(Logger.LogLevel.Warning, SupportsCancellation(routine) || context.CancellationObserved
+                        ? "Stopping..."
+                        : "Stop requested, but this routine doesn't check for it, so it will run to the end.");
+                });
+
                 var method = routine.Method;
                 var methodParameters = method.GetParameters();
                 var invokeArgs = new List<object?>(methodParameters.Length);
@@ -222,6 +382,12 @@ namespace Scripts.Scriptor.Conductor
                         continue;
                     }
 
+                    if (parameter.ParameterType == typeof(CancellationToken))
+                    {
+                        invokeArgs.Add(cancellationToken);
+                        continue;
+                    }
+
                     if (userArgIndex >= arguments.Count)
                     {
                         throw new ArgumentException("Not enough arguments provided for the routine.", nameof(arguments));
@@ -231,11 +397,27 @@ namespace Scripts.Scriptor.Conductor
                     userArgIndex++;
                 }
 
+                if (method.ReturnType == typeof(void) && method.IsDefined(typeof(AsyncStateMachineAttribute), false))
+                {
+                    Logger.WriteLine(Logger.LogLevel.Warning, "This routine is 'async void', so Scriptor can't tell when it finishes or fails. Change it to 'async Task'.");
+                }
+
                 object? instance = method.IsStatic ? null : Activator.CreateInstance(method.DeclaringType!);
-                method.Invoke(instance, invokeArgs.ToArray());
+                switch (method.Invoke(instance, invokeArgs.ToArray()))
+                {
+                    case Task task:
+                        await task.ConfigureAwait(false);
+                        break;
+                    case ValueTask valueTask:
+                        await valueTask.ConfigureAwait(false);
+                        break;
+                    case { } returned when returned.GetType() is { IsGenericType: true } type && type.GetGenericTypeDefinition() == typeof(ValueTask<>):
+                        await ((Task)type.GetMethod(nameof(ValueTask<int>.AsTask))!.Invoke(returned, null)!).ConfigureAwait(false);
+                        break;
+                }
 
                 stopwatch.Stop();
-                return new ScriptExecutionResult(true, scopeId, start, context, null, stopwatch.Elapsed);
+                return new ScriptExecutionResult(context.IsSuccess, scopeId, start, context, null, stopwatch.Elapsed);
             }
             catch (Exception ex)
             {
@@ -244,14 +426,26 @@ namespace Scripts.Scriptor.Conductor
                 var actualException = ex is TargetInvocationException { InnerException: not null }
                     ? ex.InnerException
                     : ex;
-                return new ScriptExecutionResult(false, scopeId, start, context, actualException, stopwatch.Elapsed);
+                var canceled = cancellationToken.IsCancellationRequested && IsCancellation(actualException);
+                return new ScriptExecutionResult(false, scopeId, start, context, actualException, stopwatch.Elapsed, canceled);
             }
+        }
+
+        private static bool IsCancellation(Exception exception)
+        {
+            return exception is OperationCanceledException
+                || exception is AggregateException aggregate && aggregate.Flatten().InnerExceptions.All(inner => inner is OperationCanceledException);
+        }
+
+        private static bool SupportsCancellation(ScriptRoutineDescriptor routine)
+        {
+            return routine.Method.GetParameters().Any(parameter => parameter.ParameterType == typeof(CancellationToken));
         }
 
         private ScriptCompilationResult CompileScripts()
         {
             Directory.CreateDirectory(ScriptsAssemblyPath);
-            var scriptFiles = Directory.EnumerateFiles(ScriptsRoot, "*.cs", SearchOption.AllDirectories).ToList();
+            var scriptFiles = EnumerateScriptFiles().ToList();
 
             var fullAttempt = CompileFiles(scriptFiles);
             if (fullAttempt.Succeeded)
@@ -314,35 +508,58 @@ namespace Scripts.Scriptor.Conductor
 
             var parseOptions = new CSharpParseOptions(LanguageVersion.Preview);
             var syntaxTrees = scriptFiles
-                .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), parseOptions, path))
+                .Select(path => ParseForDebugging(path, parseOptions))
                 .ToList();
 
-            var compilation = CSharpCompilation.Create(
-                "Scriptor.DynamicScripts",
-                syntaxTrees,
-                _metadataReferences,
-                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+            var compilation = CreateCompilation(syntaxTrees);
 
             var outputPath = Path.Combine(ScriptsAssemblyPath, $"CompiledScripts.{Guid.NewGuid():N}.dll");
             using var assemblyStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
-            var emitResult = compilation.Emit(assemblyStream);
+            using var symbolStream = new FileStream(GetSymbolPath(outputPath), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+            var emitResult = compilation.Emit(assemblyStream, symbolStream, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb));
 
             var diagnostics = emitResult.Diagnostics
                 .Where(diagnostic => diagnostic.Severity != DiagnosticSeverity.Hidden)
-                .Select(diagnostic =>
-                {
-                    var location = diagnostic.Location.GetMappedLineSpan();
-                    return new ScriptCompilationDiagnostic(
-                        diagnostic.Id,
-                        diagnostic.GetMessage(),
-                        diagnostic.Severity.ToString(),
-                        location.Path,
-                        location.StartLinePosition.Line + 1,
-                        location.StartLinePosition.Character + 1);
-                })
+                .Select(ToDiagnostic)
                 .ToList();
 
             return new ScriptCompilationResult(emitResult.Success, diagnostics, outputPath);
+        }
+
+        private static string GetSymbolPath(string assemblyPath) => Path.ChangeExtension(assemblyPath, ".pdb");
+
+        /// <summary>
+        /// Keeps the file's full path and a checksum of its exact bytes in the symbols. A debugger needs both to match a
+        /// breakpoint in the editor to the running code.
+        /// </summary>
+        private static SyntaxTree ParseForDebugging(string path, CSharpParseOptions options)
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return CSharpSyntaxTree.ParseText(SourceText.From(stream, checksumAlgorithm: SourceHashAlgorithm.Sha256), options, Path.GetFullPath(path));
+        }
+
+        private CSharpCompilation CreateCompilation(IEnumerable<SyntaxTree> syntaxTrees)
+        {
+            return CSharpCompilation.Create(
+                "Scriptor.DynamicScripts",
+                syntaxTrees.Prepend(ImplicitUsings),
+                _metadataReferences,
+                new CSharpCompilationOptions(
+                    OutputKind.DynamicallyLinkedLibrary,
+                    optimizationLevel: CompileForDebugging ? OptimizationLevel.Debug : OptimizationLevel.Release,
+                    nullableContextOptions: NullableContextOptions.Annotations));
+        }
+
+        private static ScriptCompilationDiagnostic ToDiagnostic(Diagnostic diagnostic)
+        {
+            var location = diagnostic.Location.GetMappedLineSpan();
+            return new ScriptCompilationDiagnostic(
+                diagnostic.Id,
+                diagnostic.GetMessage(),
+                diagnostic.Severity.ToString(),
+                location.Path,
+                location.StartLinePosition.Line + 1,
+                location.StartLinePosition.Character + 1);
         }
 
         private ScriptRuntimeSnapshot BuildSnapshot(Assembly assembly)
@@ -382,7 +599,7 @@ namespace Scripts.Scriptor.Conductor
                     var parameters = new List<ScriptParameterDescriptor>();
                     foreach (var parameter in method.GetParameters())
                     {
-                        if (parameter.ParameterType == typeof(IScriptContext))
+                        if (parameter.ParameterType == typeof(IScriptContext) || parameter.ParameterType == typeof(CancellationToken))
                         {
                             continue;
                         }
@@ -394,13 +611,20 @@ namespace Scripts.Scriptor.Conductor
                             paramAttribute?.Name,
                             paramAttribute?.Description,
                             paramAttribute?.Usage,
-                            paramAttribute?.Default));
+                            paramAttribute?.Default ?? GetDeclaredDefault(parameter)));
                     }
 
-                    routines.Add(new ScriptRoutineDescriptor(routineName, routineDescription, method, parameters));
+                    routines.Add(new ScriptRoutineDescriptor(
+                        routineName,
+                        routineDescription,
+                        method,
+                        parameters,
+                        GetSafety(routineAttribute, routineDescription),
+                        method.IsDefined(typeof(McpHiddenAttribute), false) || type.IsDefined(typeof(McpHiddenAttribute), false)));
                 }
 
-                collections.Add(new ScriptCollectionDescriptor(collectionName, collectionDescription, type, routines));
+                var group = type.GetCustomAttribute<ScriptCollectionGroupAttribute>()?.Name;
+                collections.Add(new ScriptCollectionDescriptor(collectionName, collectionDescription, type, routines, string.IsNullOrWhiteSpace(group) ? null : group.Trim()));
             }
 
             var distinctDependencies = dependencies
@@ -408,6 +632,29 @@ namespace Scripts.Scriptor.Conductor
                 .ToList();
 
             return new ScriptRuntimeSnapshot(collections, distinctDependencies);
+        }
+
+        /// <summary>The default written in the C# signature, as in <c>int retries = 3</c>.</summary>
+        private static object? GetDeclaredDefault(ParameterInfo parameter)
+        {
+            if (!parameter.HasDefaultValue || parameter.DefaultValue is null or DBNull)
+            {
+                return null;
+            }
+
+            var type = Nullable.GetUnderlyingType(parameter.ParameterType) ?? parameter.ParameterType;
+            return type.IsEnum ? Enum.ToObject(type, parameter.DefaultValue) : parameter.DefaultValue;
+        }
+
+        private static RoutineSafety GetSafety(ScriptRoutineAttribute? attribute, string description)
+        {
+            if (attribute != null && attribute.Safety != RoutineSafety.Unspecified)
+            {
+                return attribute.Safety;
+            }
+
+            // Scripts written before Safety existed warn in capitals at the start of the description.
+            return Regex.IsMatch(description, "^\\s*(DANGEROUS|DESTRUCTIVE)\\b") ? RoutineSafety.Destructive : RoutineSafety.Unspecified;
         }
 
         private static void AddDependenciesFromAttributes(
@@ -504,7 +751,7 @@ namespace Scripts.Scriptor.Conductor
             var regex = new Regex("ScriptPackageDependency\\s*\\(\\s*\"(?<id>[^\"]+)\"(?:\\s*,\\s*\"(?<version>[^\"]+)\")?", RegexOptions.Compiled);
             var results = new Dictionary<string, ScriptPackageDependency>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var file in Directory.EnumerateFiles(ScriptsRoot, "*.cs", SearchOption.AllDirectories))
+            foreach (var file in EnumerateScriptFiles())
             {
                 var content = File.ReadAllText(file);
                 var matches = regex.Matches(content);
@@ -653,9 +900,12 @@ namespace Scripts.Scriptor.Conductor
                     return false;
                 }
 
+                // Read both streams while it runs: waiting first hangs once either one fills its buffer.
+                var outputTask = process.StandardOutput.ReadToEndAsync();
+                var errorTask = process.StandardError.ReadToEndAsync();
                 process.WaitForExit();
-                var output = process.StandardOutput.ReadToEnd();
-                var error = process.StandardError.ReadToEnd();
+                var output = outputTask.GetAwaiter().GetResult();
+                var error = errorTask.GetAwaiter().GetResult();
 
                 if (!string.IsNullOrWhiteSpace(output))
                 {
@@ -788,11 +1038,10 @@ namespace Scripts.Scriptor.Conductor
 
         private static Assembly LoadAssemblyIntoContext(AssemblyLoadContext context, string assemblyPath)
         {
-            using var fileStream = new FileStream(assemblyPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var memoryStream = new MemoryStream();
-            fileStream.CopyTo(memoryStream);
-            memoryStream.Position = 0;
-            return context.LoadFromStream(memoryStream);
+            // From memory, so the files aren't locked and can be deleted.
+            using var assembly = new MemoryStream(File.ReadAllBytes(assemblyPath));
+            using var symbols = new MemoryStream(File.ReadAllBytes(GetSymbolPath(assemblyPath)));
+            return context.LoadFromStream(assembly, symbols);
         }
 
         private void ThrowIfDisposed()

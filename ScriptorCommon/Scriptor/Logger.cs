@@ -31,6 +31,9 @@ namespace Scripts.Scriptor
         private static StreamWriter? _fileWriter;
         private static string? _sessionLogPath;
         private static bool _sessionInitialized;
+        private static string? _sessionRoot;
+        private static string[] _hidden = Array.Empty<string>();
+        private const int KeepSessionLogs = 100;
 
         public delegate void LogEventHandler(string format, params object[] args);
         public delegate void LogEntryHandler(LogEntry entry);
@@ -41,8 +44,6 @@ namespace Scripts.Scriptor
 
         static Logger()
         {
-            InitializeSessionIfNeeded(null);
-
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
                 var ex = e.ExceptionObject as Exception;
@@ -53,6 +54,26 @@ namespace Scripts.Scriptor
             {
                 WriteCrashLine("UnobservedTaskException", e.Exception.ToString());
             };
+        }
+
+        /// <summary>Replaces these texts with (hidden) in everything logged from now on.</summary>
+        public static void HideValues(IEnumerable<string> values)
+        {
+            lock (_fileGate)
+            {
+                // Very short values would blank out ordinary words. Longest first, in case one contains another.
+                _hidden = _hidden.Concat(values).Where(value => value.Length >= 4).Distinct().OrderByDescending(value => value.Length).ToArray();
+            }
+        }
+
+        public static string Hide(string text)
+        {
+            foreach (var value in _hidden)
+            {
+                text = text.Replace(value, "(hidden)", StringComparison.Ordinal);
+            }
+
+            return text;
         }
 
         public static string? SessionLogPath
@@ -66,9 +87,36 @@ namespace Scripts.Scriptor
             }
         }
 
+        /// <summary>Writes the session log under this scripts folder. Changing the folder starts a new log there.</summary>
         public static void ConfigureFileLogging(string rootDirectory)
         {
-            InitializeSessionIfNeeded(rootDirectory);
+            lock (_fileGate)
+            {
+                if (_sessionInitialized && !string.Equals(_sessionRoot, rootDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    _fileWriter?.Dispose();
+                    _fileWriter = null;
+                    _sessionInitialized = false;
+                }
+
+                InitializeSessionIfNeeded(rootDirectory);
+            }
+        }
+
+        private static void DeleteOldSessionLogs(string folder)
+        {
+            // The name starts with the date, so ordering by name is ordering by age.
+            foreach (var path in Directory.EnumerateFiles(folder, "session-*.log").OrderByDescending(path => path, StringComparer.Ordinal).Skip(KeepSessionLogs))
+            {
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Another Scriptor process has it open. It goes next time.
+                }
+            }
         }
 
         private static void InitializeSessionIfNeeded(string? rootDirectory)
@@ -87,11 +135,12 @@ namespace Scripts.Scriptor
                 try
                 {
                     Directory.CreateDirectory(baseDir);
-                    var fileName = $"session-{DateTime.Now:yyyyMMdd-HHmmss-fff}.log";
+                    var fileName = $"session-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}.log";
                     _sessionLogPath = Path.Combine(baseDir, fileName);
                     var stream = new FileStream(_sessionLogPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite);
                     _fileWriter = new StreamWriter(stream) { AutoFlush = true };
                     _fileWriter.WriteLine($"[{DateTimeOffset.Now:O}] [INFO] Logger session started.");
+                    DeleteOldSessionLogs(baseDir);
                 }
                 catch
                 {
@@ -99,6 +148,7 @@ namespace Scripts.Scriptor
                 }
 
                 _sessionInitialized = true;
+                _sessionRoot = rootDirectory;
             }
         }
 
@@ -106,6 +156,7 @@ namespace Scripts.Scriptor
         {
             lock (_fileGate)
             {
+                InitializeSessionIfNeeded(null);
                 if (_fileWriter == null)
                 {
                     return;
@@ -124,6 +175,7 @@ namespace Scripts.Scriptor
         {
             lock (_fileGate)
             {
+                InitializeSessionIfNeeded(null);
                 if (_fileWriter == null)
                 {
                     return;
@@ -162,8 +214,8 @@ namespace Scripts.Scriptor
 
         public static void Write(LogLevel level, string format, params object[] args)
         {
-            var message = args != null && args.Length > 0 ? string.Format(format, args) : format;
-            EmitLegacy(level, format, args);
+            var message = Hide(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            EmitLegacy(level, message, Array.Empty<object>());
 
             var entry = new LogEntry(
                 DateTimeOffset.Now,
@@ -180,7 +232,7 @@ namespace Scripts.Scriptor
         public static void WriteProgress(string progressKey, double progressValue, string message = "")
         {
             var normalized = Math.Max(0, Math.Min(100, progressValue));
-            var output = string.IsNullOrWhiteSpace(message) ? $"Progress {normalized:0.##}%" : message;
+            var output = Hide(string.IsNullOrWhiteSpace(message) ? $"Progress {normalized:0.##}%" : message);
 
             var entry = new LogEntry(
                 DateTimeOffset.Now,
@@ -196,8 +248,8 @@ namespace Scripts.Scriptor
 
         public static void WriteToProgress(string progressKey, LogLevel level, string format, params object[] args)
         {
-            var message = args != null && args.Length > 0 ? string.Format(format, args) : format;
-            EmitLegacy(level, format, args);
+            var message = Hide(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            EmitLegacy(level, message, Array.Empty<object>());
 
             var entry = new LogEntry(
                 DateTimeOffset.Now,

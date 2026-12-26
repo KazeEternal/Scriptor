@@ -23,6 +23,9 @@ It is designed for **hot-loaded automation scripts**: drop/update `.cs` files in
 - `Scripts`  
   Console host for interactive script execution.
 
+- `Tests`  
+  Automated tests for the runtime and the MCP server: `dotnet test Tests`.
+
 - `User_Defined_Scripts`  
   Hot-loaded script source folder (your automation routines live here).
 
@@ -37,13 +40,83 @@ Create classes implementing `IScriptCollection` in `User_Defined_Scripts` and an
 - `[Parameter]`
 - optional `[ScriptPackageDependency]`
 
+Routines can be `void`, `Task` or `ValueTask`. Use `async Task`, not `async void`: Scriptor can't tell when an `async void` method ends or fails.
+
+```csharp
+[ScriptRoutine("Copy Photos", "Copies new photos to the archive.", Safety = RoutineSafety.Normal)]
+public async Task CopyPhotos(IScriptContext context, DirectoryInfo source, int retries = 3)
+{
+    foreach (var file in source.EnumerateFiles())
+    {
+        context.ThrowIfCancellationRequested();           // lets Stop work
+        await CopyAsync(file, context.CancellationToken);
+    }
+
+    context.IsSuccess = context.RunProcess("robocopy", "...") < 8;  // logs its output, and Stop ends it
+}
+```
+
+- **Stopping:** Stop works in routines that use `context.CancellationToken`, `context.ThrowIfCancellationRequested()`, `context.RunProcess(...)` or a `CancellationToken` parameter. Others run to the end, and the log says so.
+- **Failing:** throw, or set `context.IsSuccess = false`. Both count as failed in the app, the CLI (exit code 1) and MCP.
+- **Safety:** `ReadOnly`, `Normal` or `Destructive`. The app asks before running a destructive routine, and AI clients are told. Without it, a description that starts with `DANGEROUS` or `DESTRUCTIVE` counts as destructive.
+- **Defaults:** `[Parameter]` defaults win; otherwise the default in the method signature is used.
+- `[McpHidden]` on a routine or collection keeps it away from AI clients.
+- `[ScriptCollectionGroup("Pond")]` on a collection lists it under that group in the sidebar.
+
+#### Using a script in another program
+Everything Scriptor adds is optional, and nothing in a script needs Scriptor to be running. To grow a script into its own program, copy the file, reference `ScriptorCommon`, and call the method:
+
+```csharp
+await new PhotoScripts().CopyPhotos(new IScriptContext(), new DirectoryInfo(@"D:\Photos"));
+```
+
+For that reason, prefer variables in parameter values, as below, over `context.Variables.Get("DevHome", @"D:\Development")`. The method then takes an ordinary path, and only Scriptor knows where it came from. A test compiles and calls a script this way, so it stays true.
+
+### Variables
+Set named values, such as `DevHome` = `D:\Development`, under **Settings > Variables**. Then write `{DevHome}` in any value, or in a parameter's default:
+
+```csharp
+[Parameter("Repository", "Folder to build.", defaultValue: @"{DevHome}\Scriptor")] DirectoryInfo repository
+```
+
+- The name is replaced before the routine starts, in the app, playlists, the CLI and MCP. The app shows the result under the field.
+- In a file or folder, an unknown name stops the run. In other text it stays as it is, since the braces may mean something else. `${Name}` and `{{Name}}` are never touched.
+- They are stored per PC in `%LocalAppData%\Scriptor\variables.json`, not with the scripts.
+- A **secret** is encrypted for your Windows account and replaced by `(hidden)` in output, history and logs. AI assistants can use one only in a password field, and never see it.
+
 ### 2) Run from GUI
 - Start the `GUI` project.
-- Select routines in the **Collections** tree, configure parameters in **Routine Configuration**, then run them.
-- Use **PlayLists** to run saved sequential or parallel routine groups.
-- Use **Commands** for lightweight browser and program launches.
-- Right-click tree entries for contextual actions. Commands can also be double-clicked to run.
-- Use **Reload Scripts** after edits; script and command changes are also detected automatically.
+- Pick a routine on the left, set its values, and press **Run** (F5). **Stop** is Shift+F5.
+- Search with Ctrl+F. Star a routine to list it under **Favorites**; the last ones you ran are under **Recent**.
+- **Runs** keeps every run with its output and values, including runs started by the CLI and by AI assistants. **Run again** repeats one with the same values.
+- **Playlists** run several routines in order or at the same time, and can stop at the first failure.
+- **Commands** open web pages and programs.
+- The window uses the crystal glass look of Flix Curator and Music Curator. **Settings** has its opacity and a light theme.
+- Right-click anything for more: playlists, how safe a routine is, and whether AI assistants can see it.
+- Scripts reload when a file is saved. Compile errors are under **Messages**.
+
+| Key | Action |
+| --- | --- |
+| F5 / Shift+F5 | Run / stop what is selected |
+| Ctrl+F | Search |
+| Ctrl+R | Reload scripts |
+| Ctrl+, | Settings |
+| Windows+Alt+S | Quick command, from anywhere |
+
+#### Organizing and deleting
+- Right-click a collection and choose **Group** to put it in a group. Right-click a group to rename it or take it apart.
+- **Hide from sidebar** also hides it from search and quick commands. It still runs in playlists.
+- **Delete** removes the routine or collection from the script file, after showing what goes and which playlists use it. Code that other scripts need can't be deleted.
+- Both can be undone with **More > Hidden and deleted**.
+
+#### Writing and debugging in Visual Studio
+Needs Visual Studio 2026 or later, the first to support .NET 10. Scriptor picks the newest one installed and ignores older versions.
+
+- **More > Open scripts in Visual Studio** makes the scripts folder a project, `ScriptorScripts.sln`, and opens it. A class you add there loads in Scriptor when you save it. Scriptor writes the project and solution once and leaves your changes alone. Build output and package references are kept in `.scriptor`.
+- **More > New script** creates a script with one routine and opens it. **Edit script** opens a routine at its line.
+- **More > Debug with Visual Studio** attaches the debugger to the running Scriptor. Set a breakpoint in a script and run it in Scriptor. Pressing F5 in Visual Studio instead starts another Scriptor with the debugger attached.
+- Saving a script loads the new version, and the next run uses it.
+- **Settings > Compile scripts for debugging** is on by default. The CLI and MCP server always compile optimized code. Errors name the script's line either way.
 
 ### 3) Run from CLI
 The `Scripts` project supports both interactive mode and CI-friendly non-interactive mode.
@@ -85,8 +158,12 @@ dotnet run --project Scripts -- --run-playlist "Nightly Build Playlist" --playli
 #### Common options
 - `--scripts-root <path>` override scripts root folder.
 - `--playlist-file <path>` override playlist file location.
-- `--set "Key=Value"` repeatable per-parameter override.
-- `--params-file <path>` load parameter overrides from JSON.
+- `--params-file <path>` load parameter values from JSON.
+- `--set "Key=Value"` set one parameter; repeatable, and overrides the file.
+- `--var "Name=Value"` set a variable for this run; repeatable, and wins over Settings.
+- `--generate-project` create the Visual Studio project without opening it.
+
+A misspelled parameter name or a missing file is an error. Ctrl+C asks the routine to stop; press it again to end the program.
 
 ### 4) Use from AI assistants (MCP)
 The `Scripts` CLI can run as a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so MCP clients such as Claude Desktop, Claude Code, VS Code or Cursor can discover and run your routines.
@@ -98,12 +175,18 @@ dotnet build Scripts -c Release
 
 What the server exposes:
 
-- **One tool per routine.** Tool names are the routine display names in `snake_case` (for example `hello_to_a_person`). Parameters become typed JSON-schema properties keyed by the C# parameter name, with `[Parameter]` names, descriptions and defaults carried over. Enums become choice lists; `FileInfo`/`DirectoryInfo` take paths.
-- `scriptor_list_playlists`: list saved playlists and their routines.
-- `scriptor_run_playlist`: run a playlist by name.
-- `scriptor_reload_scripts`: recompile and return compile diagnostics.
+- **One tool per routine.** Tool names are the routine display names in `snake_case` (for example `hello_to_a_person`). Parameters become typed JSON-schema properties with descriptions, defaults, choices and slider ranges. Safety becomes `readOnlyHint` / `destructiveHint`. Default passwords are never sent.
+- **Runs:** `scriptor_start_routine` (in the background), `scriptor_get_run`, `scriptor_cancel_run`, `scriptor_list_runs`.
+- **Variables:** `scriptor_list_variables`, with secrets hidden.
+- **Playlists:** `scriptor_list_playlists`, `scriptor_run_playlist`.
+- **Scripts:** `scriptor_reload_scripts`. With *Let assistants read and edit script files* turned on in Settings: `scriptor_list_scripts`, `scriptor_read_script`, `scriptor_check_script`, `scriptor_write_script`. It is off by default, because it lets an assistant write and run any code as you.
+- **Resources:** `scriptor://diagnostics`, `scriptor://history`, `scriptor://runs/{runId}/output`.
 
-Tool results contain the routine's success/failure, duration, its log output, and any exception. Progress-channel updates are forwarded as MCP progress notifications when the client asks for them. The hot-reload watcher stays on, and the server notifies clients (`tools/list_changed`) whenever scripts are recompiled.
+A call that takes longer than 50 seconds returns a `runId` and keeps running, so slow routines don't hit the client's timeout. Change the limit with `--mcp-wait <seconds>`. Progress is forwarded when the client asks for it, and cancelling the request asks the routine to stop.
+
+Choose which collections assistants can use under **Settings > AI access**, which also has the configuration below ready to copy. Changes apply without restarting the client.
+
+The server supports protocol versions 2024-11-05 to 2025-11-25, which open with a handshake, and 2026-07-28, which doesn't.
 
 Example client configuration (Claude Desktop `claude_desktop_config.json`; other clients use the same `command`/`args` shape):
 
@@ -142,7 +225,7 @@ The GUI automatically picks editors by parameter type and usage hints:
 - usage hints:
   - `ui:file`
   - `ui:folder` / `ui:directory`
-  - `ui:password`
+  - `ui:password` (hidden in history, and its default is never sent to AI clients; a value you type is remembered in `defaults.json` as plain text)
   - `ui:multiline`
   - `ui:slider(min,max,step)`
 
@@ -158,13 +241,13 @@ Keep the GUI running in the background or minimized, then press **Windows+Alt+S*
 The selected routine shows its script and parameter descriptions from its attributes.
 
 ### Commands
-The **Commands** category is for lightweight URL and program launches. Commands are stored in `<ScriptsRoot>\.scriptor\commands.json` and hot-reload after file changes. New script roots receive **Open Pond.net** and **Open MakeMKV** automatically.
+The **Commands** category is for lightweight URL and program launches. Change them with **Edit commands** in the menu beside Settings. They are stored in `<ScriptsRoot>\.scriptor\commands.json` and hot-reload after file changes. New script roots receive **Open Pond.net** and **Open MakeMKV** automatically.
 
 - URL commands open HTTP(S) links in the default browser and cache the site's `/favicon.ico` when available.
 - Program commands launch a local executable with optional arguments.
 - Commands use the bundled Scriptor image when no custom/site icon is available.
 - Set `iconPath` to a PNG, ICO, or Avalonia resource URI to override an icon.
-- Default commands may be renamed; Scriptor identifies them by action rather than display name.
+- The default commands are only added to a new scripts folder, so deleted ones stay deleted.
 
 ```json
 [
@@ -189,21 +272,21 @@ The **Commands** category is for lightweight URL and program launches. Commands 
 - `context.CreateProgressChannel(...)` for managed progress keys.
 - `Report(...)` for progress updates.
 - `LogInfo/LogWarning/LogError(...)` for task-scoped nested output.
-- Use **Copy Run Log**, or right-click the log list, to copy the current run log as timestamped plain text.
+- Each line in the Runs panel has its time. Click a task to see only its messages and progress, and again to see everything. Finished runs keep this too.
+- **Copy** in the Runs panel copies a run with its values and output. Select lines and press Ctrl+C to copy only those.
 
 ### Playlists
-- Build playlists from routines.
-- Execute sequentially or via parallel groups.
-- Use **Edit Playlists** in the GUI to create, rename, reorder, and delete playlists; add routines, configure parallel groups, and change per-playlist routine parameters by selecting the routine in the playlist tree.
-- Right-click a source routine to add it to a playlist or create a playlist for it. The **Add to Playlist** submenu lists most-recently edited playlists first.
-- Right-click playlist entries to edit, remove, or refresh them. Drag a routine onto a sibling to change execution order within its sequential list or parallel group.
-- Playlist item logs can collapse automatically on completion.
-- Can be executed from CLI (`--run-playlist`) for CI/CD scenarios.
+- Create and change them with **Edit playlists**, or right-click a routine and choose **Add to playlist**.
+- Items run from top to bottom; the ones in a group run at the same time.
+- **Stop at the first failure** is on for new playlists. Playlists made before the option existed keep going, as before.
+- A routine's values in a playlist are separate from its own. Select it under the playlist to change them.
+- Drag a routine onto another to reorder.
+- Run them from the CLI with `--run-playlist`.
 
 ### Logging and diagnostics
-- Session log files are created per app session and flushed on every write.
+- Each session writes a log under `<ScriptsRoot>\.scriptor\logs`. The newest 100 are kept.
+- The last 500 runs are kept with their output under `<ScriptsRoot>\.scriptor\history`.
 - Unhandled/unobserved exceptions are logged.
-- Runtime compile diagnostics are persisted for troubleshooting.
 
 ### Script package dependencies
 - Use `[ScriptPackageDependency("Package.Id", "Version")]` in scripts.
@@ -216,7 +299,11 @@ Under `<ScriptsRoot>\\.scriptor` (typically `User_Defined_Scripts\\.scriptor`):
 - `playlists.json` - playlists
 - `commands.json` - lightweight URL and program commands
 - `window-state.json` - GUI size/position/state
-- `last-diagnostics.txt` - latest compile diagnostics
+- `routine-options.json` - favorites, safety choices, groups, what is hidden, and AI access
+- `deleted\\` - what was deleted in the app
+- `ScriptProject\\` - package references and build output for Visual Studio
+- `history\\` - finished runs and their output
+- `backups\\` - script files replaced by an AI assistant
 - `logs\\session-*.log` - session runtime logs
 - `CompiledScripts\\` - generated runtime assemblies
 

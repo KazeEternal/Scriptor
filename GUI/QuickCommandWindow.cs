@@ -15,6 +15,8 @@ namespace GUI
 {
     internal sealed class QuickCommandWindow : Window
     {
+        private const int MaxSuggestions = 20;
+
         private readonly IReadOnlyList<ScriptRoutineDescriptor> _routines;
         private readonly IReadOnlyList<CommandDefinition> _commands;
         private readonly Func<ScriptRoutineDescriptor, IReadOnlyDictionary<string, string>, Task<string?>> _runRoutine;
@@ -39,7 +41,7 @@ namespace GUI
             _runDefinedCommand = runDefinedCommand;
             _runBuiltInCommand = runBuiltInCommand;
 
-            Title = "Scriptor Quick Command";
+            Title = "Scriptor quick command";
             Width = 720;
             Height = 340;
             MinWidth = 520;
@@ -53,28 +55,27 @@ namespace GUI
                 RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
             };
 
-            _input.Watermark = "Search scripts or enter >reload, >show, or >minimize";
+            _input.Watermark = "Type a routine or command name";
             _input.Margin = new Thickness(0, 0, 0, 8);
             _input.TextChanged += (_, _) => RefreshSuggestions();
             _input.KeyDown += Input_KeyDown;
             root.Children.Add(_input);
 
             _suggestions.ItemTemplate = new FuncDataTemplate<QuickCommandSuggestion>((suggestion, _) =>
-                new TextBlock { Text = suggestion?.Label ?? string.Empty, Margin = new Thickness(6) });
+                new TextBlock { Text = suggestion?.Label ?? string.Empty, TextTrimming = TextTrimming.CharacterEllipsis });
             _suggestions.DoubleTapped += async (_, _) => await ExecuteAsync();
             _suggestions.SelectionChanged += (_, _) => UpdateSelectedDetails();
             Grid.SetRow(_suggestions, 1);
             root.Children.Add(_suggestions);
 
-            _details.Foreground = Brushes.LightGray;
             _details.TextWrapping = TextWrapping.Wrap;
             _details.MaxHeight = 78;
             Grid.SetRow(_details, 2);
             root.Children.Add(_details);
 
-            _status.Foreground = Brushes.Gray;
+            _status.Classes.Add("muted");
             _status.Margin = new Thickness(0, 8, 0, 0);
-            _status.Text = "Enter runs the selected suggestion. Script parameter overrides use: Script Name -- Parameter=Value; Parameter=Value";
+            _status.Text = "Enter runs it. Tab fills in its values to change first: Routine -- Name=Value; Name=Value. Also: >reload, >show, >minimize";
             _status.TextWrapping = TextWrapping.Wrap;
             Grid.SetRow(_status, 3);
             root.Children.Add(_status);
@@ -124,7 +125,12 @@ namespace GUI
             }
 
             _suggestions.ItemsSource = null;
-            _suggestions.ItemsSource = _matches.Take(20).ToList();
+            if (_matches.Count > MaxSuggestions)
+            {
+                _matches.RemoveRange(MaxSuggestions, _matches.Count - MaxSuggestions);
+            }
+
+            _suggestions.ItemsSource = _matches.ToList();
             _suggestions.SelectedIndex = _matches.Count > 0 ? 0 : -1;
             UpdateSelectedDetails();
         }
@@ -151,11 +157,11 @@ namespace GUI
 
             var parameterDetails = routine.Parameters.Select(parameter =>
             {
-                var name = parameter.DisplayName ?? parameter.Name;
+                var name = parameter.GetDisplayName();
                 var description = string.IsNullOrWhiteSpace(parameter.Description)
                     ? parameter.ParameterType.Name
                     : parameter.Description;
-                var defaultValue = parameter.DefaultValue?.ToString() ?? "(empty)";
+                var defaultValue = parameter.IsSecret() ? "(hidden)" : parameter.DefaultValue == null ? "(empty)" : parameter.GetDefaultText();
                 return $"{name}: {description} Default: {defaultValue}";
             });
             _details.Text = string.IsNullOrWhiteSpace(routine.Description)
@@ -165,9 +171,8 @@ namespace GUI
 
         private static bool Matches(string query, string label, string input)
         {
-            return string.IsNullOrWhiteSpace(query)
-                || label.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || input.Contains(query, StringComparison.OrdinalIgnoreCase);
+            return input.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || query.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(word => label.Contains(word, StringComparison.OrdinalIgnoreCase));
         }
 
         private async void Input_KeyDown(object? sender, KeyEventArgs e)
@@ -237,7 +242,7 @@ namespace GUI
             if (_suggestions.SelectedItem is QuickCommandSuggestion { Command: { } definedCommand })
             {
                 _status.Text = $"Running {definedCommand.Name}...";
-                _status.Foreground = Brushes.Gray;
+                SetStatusColor(error: false);
                 var commandError = await _runDefinedCommand(definedCommand);
                 if (commandError == null)
                 {
@@ -246,19 +251,19 @@ namespace GUI
                 }
 
                 _status.Text = commandError;
-                _status.Foreground = Brushes.IndianRed;
+                SetStatusColor(error: true);
                 return;
             }
 
             if (!TryParseRoutine(input, out var routine, out var values, out var error))
             {
                 _status.Text = error;
-                _status.Foreground = Brushes.IndianRed;
+                SetStatusColor(error: true);
                 return;
             }
 
             _status.Text = $"Running {routine.Name}...";
-            _status.Foreground = Brushes.Gray;
+            SetStatusColor(error: false);
             var runError = await _runRoutine(routine, values);
             if (runError == null)
             {
@@ -267,7 +272,13 @@ namespace GUI
             }
 
             _status.Text = runError;
-            _status.Foreground = Brushes.IndianRed;
+            SetStatusColor(error: true);
+        }
+
+        private void SetStatusColor(bool error)
+        {
+            _status.Classes.Set("muted", !error);
+            _status.Classes.Set("error", error);
         }
 
         private bool TryParseRoutine(
@@ -287,8 +298,8 @@ namespace GUI
             }
 
             var parsed = routine.Parameters.ToDictionary(
-                parameter => parameter.DisplayName ?? parameter.Name,
-                parameter => parameter.DefaultValue?.ToString() ?? string.Empty,
+                parameter => parameter.GetDisplayName(),
+                parameter => parameter.GetDefaultText(),
                 StringComparer.OrdinalIgnoreCase);
             if (segments.Length == 2 && !string.IsNullOrWhiteSpace(segments[1]))
             {
@@ -332,31 +343,33 @@ namespace GUI
 
             public static IReadOnlyList<QuickCommandSuggestion> Commands { get; } =
             [
-                new("Command: Reload scripts", ">reload"),
-                new("Command: Show Scriptor", ">show"),
-                new("Command: Minimize Scriptor", ">minimize"),
+                new("Reload scripts", ">reload"),
+                new("Show Scriptor", ">show"),
+                new("Minimize Scriptor", ">minimize"),
             ];
 
             public static QuickCommandSuggestion ForRoutine(ScriptRoutineDescriptor routine)
             {
+                // A password left out keeps its default, without showing it on screen.
                 var values = routine.Parameters
-                    .Select(parameter => $"{parameter.DisplayName ?? parameter.Name}={parameter.DefaultValue}")
+                    .Where(parameter => !parameter.IsSecret())
+                    .Select(parameter => $"{parameter.GetDisplayName()}={parameter.GetDefaultText()}")
                     .ToList();
                 var input = values.Count == 0
                     ? routine.Name
                     : $"{routine.Name} -- {string.Join("; ", values)}";
                 var description = string.IsNullOrWhiteSpace(routine.Description)
                     ? string.Empty
-                    : $" — {routine.Description}";
-                return new QuickCommandSuggestion($"Run: {routine.Name}{description}", input, routine);
+                    : $": {routine.Description}";
+                return new QuickCommandSuggestion($"{routine.Name}{description}", input, routine);
             }
 
             public static QuickCommandSuggestion ForDefinedCommand(CommandDefinition command)
             {
                 var description = string.IsNullOrWhiteSpace(command.Description)
                     ? string.Empty
-                    : $" — {command.Description}";
-                return new QuickCommandSuggestion($"Command: {command.Name}{description}", command.Name, command: command);
+                    : $": {command.Description}";
+                return new QuickCommandSuggestion($"{command.Name}{description}", command.Name, command: command);
             }
 
             public static bool TryGetCommand(string input, out QuickCommandAction command)
